@@ -1,0 +1,41 @@
+From 2e45c4aa14d75f516ce72a3200163e2595234c8c Mon Sep 17 00:00:00 2001
+From: mactan-sc <77816662+mactan-sc@users.noreply.github.com>
+Date: Mon, 19 Oct 2026 11:19:50 -0500
+Subject: [PATCH] current thread for writing minidump
+
+---
+ dlls/dbghelp/minidump.c | 18 ++----------------
+ 1 file changed, 2 insertions(+), 16 deletions(-)
+
+diff --git a/dlls/dbghelp/minidump.c b/dlls/dbghelp/minidump.c
+index 2ed2d0d9a29..d1c1b498a86 100644
+--- a/dlls/dbghelp/minidump.c
++++ b/dlls/dbghelp/minidump.c
+@@ -1070,22 +1070,8 @@ BOOL WINAPI MiniDumpWriteDump(HANDLE hProcess, DWORD pid, HANDLE hFile,
+     dc.except_param = (ExceptionParam && ExceptionParam->ExceptionPointers) ? ExceptionParam : NULL;
+     dc.user_stream = UserStreamParam;
+ 
+-    /* have a dedicated thread for fetching info on self */
+-    if (dc.pid != GetCurrentProcessId())
+-        ret = write_minidump(&dc);
+-    else
+-    {
+-        DWORD  exit_code;
+-        HANDLE h = CreateThread(NULL, 0, write_minidump, &dc, 0, NULL);
+-        if (h)
+-        {
+-            if (WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 && GetExitCodeThread(h, &exit_code))
+-                ret = exit_code;
+-            else
+-                TerminateThread(h, 0);
+-            CloseHandle(h);
+-        }
+-    }
++    /* current thread for fetching info on self */
++    ret = write_minidump(&dc);
+ 
+     if (sym_initialized)
+         SymCleanup(hProcess);
+-- 
+2.56.0
+
