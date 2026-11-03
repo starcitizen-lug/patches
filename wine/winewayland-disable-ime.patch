@@ -1,0 +1,34 @@
+From e5203d6b36412970890de21ea1cf5cc842fb18df Mon Sep 17 00:00:00 2001
+From: mactan-sc <77816662+mactan-sc@users.noreply.github.com>
+Date: Tue, 3 Nov 2026 16:29:48 -0600
+Subject: [PATCH] WL IME BAD
+
+---
+ dlls/winewayland.drv/wayland.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 118ee2d6945..d96f3c353ee 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -145,7 +145,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         seat->global_id = id;
+         wl_seat_add_listener(seat->wl_seat, &seat_listener, NULL);
+         pthread_mutex_unlock(&seat->mutex);
+-        if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init();
++        /* if (process_wayland.zwp_text_input_manager_v3) wayland_text_input_init(); */
+         /* Recreate the data device for the new seat. */
+         if (process_wayland.data_device.zwlr_data_control_device_v1 ||
+             process_wayland.data_device.wl_data_device)
+@@ -177,7 +177,7 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+     {
+         process_wayland.zwp_text_input_manager_v3 =
+             wl_registry_bind(registry, id, &zwp_text_input_manager_v3_interface, 1);
+-        if (process_wayland.seat.wl_seat) wayland_text_input_init();
++        /* if (process_wayland.seat.wl_seat) wayland_text_input_init(); */
+     }
+     else if (strcmp(interface, "zwlr_data_control_manager_v1") == 0)
+     {
+-- 
+2.56.0
+
