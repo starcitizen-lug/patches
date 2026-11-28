@@ -267,7 +267,7 @@ index 14dffd725f1..9b2c7ea2a09 100644
  
 -  if ((status = RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine\\VR", 0, KEY_READ, &vr_key))) {
 +  if ((status = RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine\\XR", 0, KEY_READ, &vr_key))) {
-     ERR("Could not create key, status %#x.\n", status);
+     ERR("Could not create key, status %#lx.\n", status);
      return FALSE;
    }
  
@@ -276,7 +276,7 @@ index 14dffd725f1..9b2c7ea2a09 100644
 +
    size = sizeof(value);
    if ((status = RegQueryValueExA(vr_key, "state", NULL, &type, (BYTE *)&value, &size))) {
-     ERR("Could not query value, status %#x.\n", status);
+     ERR("Could not query value, status %#lx.\n", status);
 @@ -216,12 +219,15 @@ static BOOL wine_openxr_unix_init_once(void) {
    return InitOnceExecuteOnce(&init_once, wine_openxr_unix_init, NULL, NULL);
  }
