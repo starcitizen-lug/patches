@@ -1,0 +1,203 @@
+From 85577c41d44d56d01a26bb196bfecc635210701a Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:15:28 +0000
+Subject: [PATCH] devenum: Support @device:pnp: monikers.
+
+Parse and bind "@device:pnp:<device interface path>" display names, reading
+CLSID and FriendlyName from the interface's "Device Parameters" key via
+setupapi, so DirectShow can bind a filter for a specific camera.
+---
+ dlls/devenum/Makefile.in        |  2 +-
+ dlls/devenum/devenum_private.h  |  4 +-
+ dlls/devenum/mediacatenum.c     | 68 +++++++++++++++++++++++++++++++--
+ dlls/devenum/parsedisplayname.c | 11 +++++-
+ 4 files changed, 78 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/devenum/Makefile.in b/dlls/devenum/Makefile.in
+index 63363c4..e634667 100644
+--- a/dlls/devenum/Makefile.in
++++ b/dlls/devenum/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = devenum.dll
+-IMPORTS   = dmoguids strmiids uuid ole32 oleaut32 avicap32 winmm user32 advapi32 dsound msdmo
++IMPORTS   = dmoguids strmiids uuid ole32 oleaut32 avicap32 winmm user32 advapi32 dsound msdmo setupapi
+ DELAYIMPORTS = msvfw32
+ 
+ VER_FILEDESCRIPTION_STR = "Wine Device Enumerator Library"
+diff --git a/dlls/devenum/devenum_private.h b/dlls/devenum/devenum_private.h
+index 0fd8b7b..6b703b4 100644
+--- a/dlls/devenum/devenum_private.h
++++ b/dlls/devenum/devenum_private.h
+@@ -32,6 +32,7 @@ enum device_type
+     DEVICE_FILTER,
+     DEVICE_CODEC,
+     DEVICE_DMO,
++    DEVICE_PNP,     /* a device interface, named by its path */
+ };
+ 
+ struct moniker
+@@ -41,7 +42,7 @@ struct moniker
+     CLSID class;
+     BOOL has_class;
+     enum device_type type;
+-    WCHAR *name;    /* for filters and codecs */
++    WCHAR *name;    /* for filters and codecs; the device path for PnP devices */
+     CLSID clsid;    /* for DMOs */
+ 
+     IPropertyBag IPropertyBag_iface;
+@@ -51,6 +52,7 @@ HRESULT create_filter_data(VARIANT *var, REGFILTER2 *rgf);
+ struct moniker *dmo_moniker_create(const GUID class, const GUID clsid);
+ struct moniker *codec_moniker_create(const GUID *class, const WCHAR *name);
+ struct moniker *filter_moniker_create(const GUID *class, const WCHAR *name);
++struct moniker *pnp_moniker_create(const WCHAR *path);
+ HRESULT enum_moniker_create(REFCLSID class, IEnumMoniker **enum_mon);
+ 
+ extern ICreateDevEnum devenum_factory;
+diff --git a/dlls/devenum/mediacatenum.c b/dlls/devenum/mediacatenum.c
+index 7ba370a..adb5fb8 100644
+--- a/dlls/devenum/mediacatenum.c
++++ b/dlls/devenum/mediacatenum.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "devenum_private.h"
++#include "setupapi.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -107,6 +108,25 @@ static ULONG WINAPI property_bag_Release(IPropertyBag *iface)
+     return IMoniker_Release(&moniker->IMoniker_iface);
+ }
+ 
++/* Open the registry key of a device interface ("Device Parameters"), which
++ * holds the CLSID of the filter that drives it and its FriendlyName. */
++static LONG open_pnp_key(const WCHAR *path, HKEY *key)
++{
++    SP_DEVICE_INTERFACE_DATA iface = {.cbSize = sizeof(iface)};
++    HDEVINFO set;
++    LONG ret;
++
++    if ((set = SetupDiCreateDeviceInfoList(NULL, NULL)) == INVALID_HANDLE_VALUE)
++        return GetLastError();
++    if (SetupDiOpenDeviceInterfaceW(set, path, 0, &iface)
++            && (*key = SetupDiOpenDeviceInterfaceRegKey(set, &iface, 0, KEY_READ)) != INVALID_HANDLE_VALUE)
++        ret = ERROR_SUCCESS;
++    else if (!(ret = GetLastError()))
++        ret = ERROR_FILE_NOT_FOUND;
++    SetupDiDestroyDeviceInfoList(set);
++    return ret;
++}
++
+ static HRESULT WINAPI property_bag_Read(IPropertyBag *iface,
+         const WCHAR *name, VARIANT *var, IErrorLog *errorlog)
+ {
+@@ -217,13 +237,31 @@ static HRESULT WINAPI property_bag_Read(IPropertyBag *iface,
+             return HRESULT_FROM_WIN32(ret);
+         break;
+ 
++    case DEVICE_PNP:
++        if (!wcscmp(name, L"DevicePath"))
++        {
++            if (V_VT(var) == VT_EMPTY)
++                V_VT(var) = VT_BSTR;
++            if (V_VT(var) != VT_BSTR)
++                return E_INVALIDARG;
++            V_BSTR(var) = SysAllocString(moniker->name);
++            return V_BSTR(var) ? S_OK : E_OUTOFMEMORY;
++        }
++        if ((ret = open_pnp_key(moniker->name, &key)))
++            return HRESULT_FROM_WIN32(ret);
++        parent = NULL;
++        break;
++
+     DEFAULT_UNREACHABLE;
+     }
+ 
+-    ret = RegOpenKeyExW(parent, moniker->name, 0, KEY_READ, &key);
+-    RegCloseKey(parent);
+-    if (ret)
+-        return HRESULT_FROM_WIN32(ret);
++    if (parent)
++    {
++        ret = RegOpenKeyExW(parent, moniker->name, 0, KEY_READ, &key);
++        RegCloseKey(parent);
++        if (ret)
++            return HRESULT_FROM_WIN32(ret);
++    }
+ 
+     if ((ret = RegQueryValueExW(key, name, NULL, NULL, NULL, &size)))
+     {
+@@ -308,6 +346,7 @@ static HRESULT WINAPI property_bag_Write(IPropertyBag *iface, const WCHAR *name,
+     switch (moniker->type)
+     {
+     case DEVICE_DMO:
++    case DEVICE_PNP:
+         return E_ACCESSDENIED;
+ 
+     case DEVICE_FILTER:
+@@ -719,6 +758,8 @@ static HRESULT WINAPI moniker_GetDisplayName(IMoniker *iface, IBindCtx *pbc,
+             wcscpy(buffer, L"@device:sw:");
+         else if (This->type == DEVICE_CODEC)
+             wcscpy(buffer, L"@device:cm:");
++        else if (This->type == DEVICE_PNP)
++            wcscpy(buffer, L"@device:pnp:");
+ 
+         if (This->has_class)
+         {
+@@ -796,6 +837,25 @@ struct moniker *filter_moniker_create(const GUID *class, const WCHAR *name)
+     return object;
+ }
+ 
++struct moniker *pnp_moniker_create(const WCHAR *path)
++{
++    struct moniker *object;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return NULL;
++
++    object->IMoniker_iface.lpVtbl = &IMoniker_Vtbl;
++    object->IPropertyBag_iface.lpVtbl = &IPropertyBag_Vtbl;
++    object->ref = 1;
++    object->type = DEVICE_PNP;
++    if (!(object->name = wcsdup(path)))
++    {
++        free(object);
++        return NULL;
++    }
++    return object;
++}
++
+ struct moniker *codec_moniker_create(const GUID *class, const WCHAR *name)
+ {
+     struct moniker *object;
+diff --git a/dlls/devenum/parsedisplayname.c b/dlls/devenum/parsedisplayname.c
+index 477f2f3..c65a857 100644
+--- a/dlls/devenum/parsedisplayname.c
++++ b/dlls/devenum/parsedisplayname.c
+@@ -92,13 +92,22 @@ static HRESULT WINAPI devenum_parser_ParseDisplayName(IParseDisplayName *iface,
+         type = DEVICE_DMO;
+         name += 4;
+     }
++    else if (!wcsncmp(name, L"pnp:", 4))
++    {
++        type = DEVICE_PNP;
++        name += 4;
++    }
+     else
+     {
+         FIXME("unhandled device type %s\n", debugstr_w(name));
+         return MK_E_SYNTAX;
+     }
+ 
+-    if (type == DEVICE_DMO)
++    if (type == DEVICE_PNP)
++    {
++        moniker = pnp_moniker_create(name);
++    }
++    else if (type == DEVICE_DMO)
+     {
+         lstrcpynW(buffer, name, CHARS_IN_GUID);
+         if (FAILED(CLSIDFromString(buffer, &clsid)))
+-- 
+2.56.1
+

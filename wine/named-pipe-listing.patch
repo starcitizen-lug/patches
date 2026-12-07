@@ -1,0 +1,557 @@
+From 1a8c64d122ac93e5865552291d09da55124e5155 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:15:28 +0000
+Subject: [PATCH] ntdll, server: Support listing the named pipe directory.
+
+FindFirstFile("\\.\pipe\*") failed because NtQueryDirectoryFile only
+listed Unix directories. Add server requests to enumerate the pipe namespace
+and use them from NtQueryDirectoryFile. Software that discovers services by
+listing pipes (e.g. Tobii's stream engine) needs this. Bumps the server
+protocol; generated files included.
+---
+ dlls/ntdll/unix/file.c         | 145 +++++++++++++++++++++++++++++++++
+ include/wine/server_protocol.h |  42 +++++++++-
+ server/named_pipe.c            |  90 ++++++++++++++++++++
+ server/object.c                |  13 +++
+ server/object.h                |   3 +
+ server/protocol.def            |  21 +++++
+ server/request_handlers.h      |  15 ++++
+ server/request_trace.h         |  28 +++++++
+ 8 files changed, 356 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d99a9a1..28c229e 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2565,6 +2565,142 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
+ }
+ 
+ 
++/***********************************************************************
++ *           get_pipe_dir_entry
++ *
++ * Fill one directory entry for a named pipe; the counterpart of get_dir_data_entry.
++ */
++static NTSTATUS get_pipe_dir_entry( const WCHAR *name, ULONG name_len, void *info_ptr, IO_STATUS_BLOCK *io,
++                                    ULONG max_length, FILE_INFORMATION_CLASS class,
++                                    union file_directory_info **last_info )
++{
++    union file_directory_info *info;
++    ULONG start, dir_size;
++
++    start = dir_info_align( io->Information );
++    dir_size = dir_info_size( class, 0 );
++    if (start + dir_size > max_length) return STATUS_MORE_ENTRIES;
++
++    max_length -= start + dir_size;
++    /* if this is not the first entry, fail; the first entry is always returned (but truncated) */
++    if (*last_info && name_len > max_length) return STATUS_MORE_ENTRIES;
++
++    info = (union file_directory_info *)((char *)info_ptr + start);
++    memset( info, 0, dir_size );
++    if (class != FileNamesInformation) info->dir.FileAttributes = FILE_ATTRIBUTE_NORMAL;
++
++    switch (class)
++    {
++    case FileDirectoryInformation:           info->dir.FileNameLength = name_len; break;
++    case FileFullDirectoryInformation:       info->full.FileNameLength = name_len; break;
++    case FileIdFullDirectoryInformation:     info->id_full.FileNameLength = name_len; break;
++    case FileBothDirectoryInformation:       info->both.FileNameLength = name_len; break;
++    case FileIdBothDirectoryInformation:     info->id_both.FileNameLength = name_len; break;
++    case FileIdExtdBothDirectoryInformation: info->extd_both.FileNameLength = name_len; break;
++    case FileIdGlobalTxDirectoryInformation: info->id_tx.FileNameLength = name_len; break;
++    case FileNamesInformation:               info->names.FileNameLength = name_len; break;
++    default: assert(0); return 0;
++    }
++
++    memcpy( (char *)info + dir_size, name, min( name_len, max_length ) );
++    io->Information = start + dir_size + min( name_len, max_length );
++    if (*last_info) (*last_info)->next = (char *)info - (char *)*last_info;
++    *last_info = info;
++    return name_len > max_length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
++ *           query_named_pipe_dir
++ *
++ * NtQueryDirectoryFile on the root directory of the named pipe device
++ * (\\.\pipe\), which has no Unix directory behind it: the names come from
++ * the server, which also keeps the scan position and mask for the handle.
++ */
++static NTSTATUS query_named_pipe_dir( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                                      FILE_INFORMATION_CLASS class, BOOLEAN single_entry,
++                                      const UNICODE_STRING *mask, BOOLEAN restart_scan )
++{
++    union file_directory_info *last_info = NULL;
++    data_size_t size = 4096, total = 0, mask_len = 0, off;
++    unsigned int pos = 0, index, status;
++    UNICODE_STRING kept_mask;
++    int fresh = 0;
++    char *data = NULL, *new_data;
++
++    for (;;)
++    {
++        if (!(new_data = realloc( data, size )))
++        {
++            free( data );
++            return STATUS_NO_MEMORY;
++        }
++        data = new_data;
++        SERVER_START_REQ( query_named_pipe_dir )
++        {
++            req->handle  = wine_server_obj_handle( handle );
++            req->restart = restart_scan;
++            if (mask && mask->Length) wine_server_add_data( req, mask->Buffer, mask->Length );
++            wine_server_set_reply( req, data, size );
++            status   = wine_server_call( req );
++            pos      = reply->pos;
++            fresh    = reply->fresh;
++            mask_len = reply->mask_len;
++            total    = reply->total;
++        }
++        SERVER_END_REQ;
++        if (status != STATUS_BUFFER_OVERFLOW || total <= size) break;
++        size = total;
++    }
++    if (status)
++    {
++        free( data );
++        return status;
++    }
++
++    kept_mask.Buffer = (WCHAR *)data;
++    kept_mask.Length = kept_mask.MaximumLength = mask_len;
++    io->Information = 0;
++    status = STATUS_SUCCESS;
++
++    off = (mask_len + 3) & ~3;
++    for (index = 0; off + sizeof(data_size_t) <= total; index++)
++    {
++        data_size_t name_len;
++        const WCHAR *name;
++
++        memcpy( &name_len, data + off, sizeof(name_len) );
++        name = (const WCHAR *)(data + off + sizeof(data_size_t));
++        off += (sizeof(data_size_t) + name_len + 3) & ~3;
++        if (index < pos) continue;
++
++        if (!mask_len || match_filename( name, name_len / sizeof(WCHAR), &kept_mask ))
++        {
++            status = get_pipe_dir_entry( name, name_len, buffer, io, length, class, &last_info );
++            if (status == STATUS_MORE_ENTRIES) break;
++        }
++        pos = index + 1;
++        if (status == STATUS_BUFFER_OVERFLOW || (single_entry && last_info)) break;
++    }
++    free( data );
++
++    if (!last_info) status = fresh ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
++    else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
++
++    SERVER_START_REQ( set_named_pipe_dir_pos )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        req->pos    = pos;
++        wine_server_call( req );
++    }
++    SERVER_END_REQ;
++
++    if (status != STATUS_NO_SUCH_FILE) io->Status = status;
++    TRACE( "named pipe directory => %x (%ld)\n", status, io->Information );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQueryDirectoryFile   (NTDLL.@)
+  */
+@@ -2615,7 +2751,16 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+     if (!buffer) return STATUS_ACCESS_VIOLATION;
+ 
+     if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, NULL )))
++    {
++        if (status == STATUS_BAD_DEVICE_TYPE)
++        {
++            /* no Unix fd: the named pipe root directory is listed by the server */
++            unsigned int pipe_status = query_named_pipe_dir( handle, io, buffer, length, info_class,
++                                                             single_entry, mask, restart_scan );
++            if (pipe_status != STATUS_OBJECT_TYPE_MISMATCH) return pipe_status;
++        }
+         return status;
++    }
+ 
+     if (type != FD_TYPE_DIR)
+     {
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 68a4049..9308a71 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -2025,6 +2025,40 @@ struct get_directory_cache_entry_reply
+ 
+ 
+ 
++struct query_named_pipe_dir_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++    int          restart;
++    /* VARARG(mask,unicode_str); */
++    char __pad_20[4];
++};
++struct query_named_pipe_dir_reply
++{
++    struct reply_header __header;
++    unsigned int pos;
++    int          fresh;
++    data_size_t  mask_len;
++    data_size_t  total;
++    /* VARARG(data,bytes); */
++};
++
++
++
++struct set_named_pipe_dir_pos_request
++{
++    struct request_header __header;
++    obj_handle_t handle;
++    unsigned int pos;
++    char __pad_20[4];
++};
++struct set_named_pipe_dir_pos_reply
++{
++    struct reply_header __header;
++};
++
++
++
+ struct flush_request
+ {
+     struct request_header __header;
+@@ -6322,6 +6356,8 @@ enum request
+     REQ_get_handle_fd,
+     REQ_get_handle_mach_port,
+     REQ_get_directory_cache_entry,
++    REQ_query_named_pipe_dir,
++    REQ_set_named_pipe_dir_pos,
+     REQ_flush,
+     REQ_get_file_info,
+     REQ_set_file_info,
+@@ -6636,6 +6672,8 @@ union generic_request
+     struct get_handle_fd_request get_handle_fd_request;
+     struct get_handle_mach_port_request get_handle_mach_port_request;
+     struct get_directory_cache_entry_request get_directory_cache_entry_request;
++    struct query_named_pipe_dir_request query_named_pipe_dir_request;
++    struct set_named_pipe_dir_pos_request set_named_pipe_dir_pos_request;
+     struct flush_request flush_request;
+     struct get_file_info_request get_file_info_request;
+     struct set_file_info_request set_file_info_request;
+@@ -6948,6 +6986,8 @@ union generic_reply
+     struct get_handle_fd_reply get_handle_fd_reply;
+     struct get_handle_mach_port_reply get_handle_mach_port_reply;
+     struct get_directory_cache_entry_reply get_directory_cache_entry_reply;
++    struct query_named_pipe_dir_reply query_named_pipe_dir_reply;
++    struct set_named_pipe_dir_pos_reply set_named_pipe_dir_pos_reply;
+     struct flush_reply flush_reply;
+     struct get_file_info_reply get_file_info_reply;
+     struct set_file_info_reply set_file_info_reply;
+@@ -7206,6 +7246,6 @@ union generic_reply
+     struct alpc_create_port_reply alpc_create_port_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 993
++#define SERVER_PROTOCOL_VERSION 994
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index 8096d1a..178c049 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -100,6 +100,11 @@ struct named_pipe_device_file
+     struct object             obj;         /* object header */
+     struct fd                *fd;          /* pseudo-fd for ioctls */
+     struct named_pipe_device *device;      /* named pipe device */
++    /* directory scan state, for the root directory only */
++    unsigned int              scan_pos;    /* index of the next name to return */
++    int                       scanned;     /* names were returned on this handle before */
++    WCHAR                    *scan_mask;   /* search mask kept from the first query */
++    data_size_t               scan_mask_len;
+ };
+ 
+ struct named_pipe_init_data
+@@ -521,6 +526,10 @@ static struct object *named_pipe_device_lookup_name( struct object *obj, struct
+ 
+         dir->fd = NULL;  /* defer alloc_pseudo_fd() until after we have options */
+         dir->device = (struct named_pipe_device *)grab_object( obj );
++        dir->scan_pos = 0;
++        dir->scanned = 0;
++        dir->scan_mask = NULL;
++        dir->scan_mask_len = 0;
+ 
+         return &dir->obj;
+     }
+@@ -665,6 +674,7 @@ static void named_pipe_dir_destroy( struct object *obj )
+     struct named_pipe_device_file *file = (struct named_pipe_device_file *)obj;
+     assert( obj->ops == &named_pipe_dir_ops );
+     if (file->fd) release_object( file->fd );
++    free( file->scan_mask );
+     release_object( file->device );
+ }
+ 
+@@ -1646,3 +1656,83 @@ DECL_HANDLER(create_named_pipe)
+ 
+     release_object( pipe );
+ }
++
++struct pipe_name_list
++{
++    char        *ptr;     /* output position, or NULL to only count */
++    data_size_t  size;    /* size of the names */
++};
++
++static void add_pipe_name( const struct object_name *name, void *context )
++{
++    struct pipe_name_list *list = context;
++    data_size_t entry = (sizeof(data_size_t) + name->len + 3) & ~3;
++
++    if (list->ptr)
++    {
++        memset( list->ptr, 0, entry );
++        memcpy( list->ptr, &name->len, sizeof(data_size_t) );
++        memcpy( list->ptr + sizeof(data_size_t), name->name, name->len );
++        list->ptr += entry;
++    }
++    list->size += entry;
++}
++
++/* read the names on the named pipe root directory */
++DECL_HANDLER(query_named_pipe_dir)
++{
++    struct named_pipe_device_file *dir;
++    struct pipe_name_list list = { NULL, 0 };
++    data_size_t mask_size;
++    char *data;
++
++    if (!(dir = (struct named_pipe_device_file *)get_handle_obj( current->process, req->handle,
++                                                                  FILE_LIST_DIRECTORY, &named_pipe_dir_ops )))
++        return;
++
++    if ((req->restart || !dir->scanned) && get_req_data_size())
++    {
++        WCHAR *mask = memdup( get_req_data(), get_req_data_size() );
++        if (!mask)
++        {
++            release_object( dir );
++            return;
++        }
++        free( dir->scan_mask );
++        dir->scan_mask = mask;
++        dir->scan_mask_len = get_req_data_size();
++    }
++    if (req->restart) dir->scan_pos = 0;
++
++    enum_namespace_names( dir->device->pipes, add_pipe_name, &list );
++    mask_size = (dir->scan_mask_len + 3) & ~3;
++
++    reply->pos      = dir->scan_pos;
++    reply->fresh    = !dir->scanned;
++    reply->mask_len = dir->scan_mask_len;
++    reply->total    = mask_size + list.size;
++
++    if (reply->total > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );
++    else if ((data = set_reply_data_size( reply->total )))
++    {
++        memset( data, 0, mask_size );
++        if (dir->scan_mask_len) memcpy( data, dir->scan_mask, dir->scan_mask_len );
++        list.ptr  = data + mask_size;
++        list.size = 0;
++        enum_namespace_names( dir->device->pipes, add_pipe_name, &list );
++        dir->scanned = 1;
++    }
++    release_object( dir );
++}
++
++/* set the scan position on the named pipe root directory */
++DECL_HANDLER(set_named_pipe_dir_pos)
++{
++    struct named_pipe_device_file *dir;
++
++    if (!(dir = (struct named_pipe_device_file *)get_handle_obj( current->process, req->handle,
++                                                                  FILE_LIST_DIRECTORY, &named_pipe_dir_ops )))
++        return;
++    dir->scan_pos = req->pos;
++    release_object( dir );
++}
+diff --git a/server/object.c b/server/object.c
+index d167a84..95dcf04 100644
+--- a/server/object.c
++++ b/server/object.c
+@@ -620,6 +620,19 @@ struct object *find_object_index( const struct namespace *namespace, unsigned in
+     return NULL;
+ }
+ 
++/* call a function for each name in a namespace */
++void enum_namespace_names( const struct namespace *namespace,
++                           void (*callback)( const struct object_name *name, void *context ),
++                           void *context )
++{
++    const struct object_name *ptr;
++    unsigned int i;
++
++    for (i = 0; i < namespace->hash_size; i++)
++        LIST_FOR_EACH_ENTRY( ptr, &namespace->names[i], const struct object_name, entry )
++            callback( ptr, context );
++}
++
+ /* allocate a namespace */
+ struct namespace *create_namespace( unsigned int hash_size )
+ {
+diff --git a/server/object.h b/server/object.h
+index dfd6589..f6ea810 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -186,6 +186,9 @@ obj_handle_t create_named_obj_handle( struct process *process, const struct obje
+ extern void *open_named_object( const struct object_params *params );
+ extern void unlink_named_object( struct object *obj );
+ extern struct namespace *create_namespace( unsigned int hash_size );
++extern void enum_namespace_names( const struct namespace *namespace,
++                                 void (*callback)( const struct object_name *name, void *context ),
++                                 void *context );
+ extern void free_kernel_objects( struct object *obj );
+ /* grab/release_object can take any pointer, but you better make sure */
+ /* that the thing pointed to starts with a struct object... */
+diff --git a/server/protocol.def b/server/protocol.def
+index 69e348b..43af276 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1732,6 +1732,27 @@ enum server_fd_type
+ @END
+ 
+ 
++/* Read the names on the named pipe root directory, for NtQueryDirectoryFile */
++@REQ(query_named_pipe_dir)
++    obj_handle_t handle;        /* handle to the named pipe root directory */
++    int          restart;       /* restart the scan from the first name */
++    VARARG(mask,unicode_str);   /* search mask, kept if this is the first query or a restart */
++@REPLY
++    unsigned int pos;           /* index of the next name to return */
++    int          fresh;         /* no names were returned on this handle before */
++    data_size_t  mask_len;      /* length of the kept mask at the start of the data */
++    data_size_t  total;         /* size of the data needed */
++    VARARG(data,bytes);         /* kept mask, then each name: data_size_t length, then the name, aligned to 4 */
++@END
++
++
++/* Set the scan position on the named pipe root directory */
++@REQ(set_named_pipe_dir_pos)
++    obj_handle_t handle;        /* handle to the named pipe root directory */
++    unsigned int pos;           /* index of the next name to return */
++@END
++
++
+ /* Flush a file buffers */
+ @REQ(flush)
+     struct async_data async;    /* async I/O parameters */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 5b83f7d..bab5576 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -58,6 +58,8 @@ DECL_HANDLER(get_handle_unix_name);
+ DECL_HANDLER(get_handle_fd);
+ DECL_HANDLER(get_handle_mach_port);
+ DECL_HANDLER(get_directory_cache_entry);
++DECL_HANDLER(query_named_pipe_dir);
++DECL_HANDLER(set_named_pipe_dir_pos);
+ DECL_HANDLER(flush);
+ DECL_HANDLER(get_file_info);
+ DECL_HANDLER(set_file_info);
+@@ -369,6 +371,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_get_handle_fd,
+     (req_handler)req_get_handle_mach_port,
+     (req_handler)req_get_directory_cache_entry,
++    (req_handler)req_query_named_pipe_dir,
++    (req_handler)req_set_named_pipe_dir_pos,
+     (req_handler)req_flush,
+     (req_handler)req_get_file_info,
+     (req_handler)req_set_file_info,
+@@ -1014,6 +1018,17 @@ C_ASSERT( offsetof(struct get_directory_cache_entry_request, handle) == 12 );
+ C_ASSERT( sizeof(struct get_directory_cache_entry_request) == 16 );
+ C_ASSERT( offsetof(struct get_directory_cache_entry_reply, entry) == 8 );
+ C_ASSERT( sizeof(struct get_directory_cache_entry_reply) == 16 );
++C_ASSERT( offsetof(struct query_named_pipe_dir_request, handle) == 12 );
++C_ASSERT( offsetof(struct query_named_pipe_dir_request, restart) == 16 );
++C_ASSERT( sizeof(struct query_named_pipe_dir_request) == 24 );
++C_ASSERT( offsetof(struct query_named_pipe_dir_reply, pos) == 8 );
++C_ASSERT( offsetof(struct query_named_pipe_dir_reply, fresh) == 12 );
++C_ASSERT( offsetof(struct query_named_pipe_dir_reply, mask_len) == 16 );
++C_ASSERT( offsetof(struct query_named_pipe_dir_reply, total) == 20 );
++C_ASSERT( sizeof(struct query_named_pipe_dir_reply) == 24 );
++C_ASSERT( offsetof(struct set_named_pipe_dir_pos_request, handle) == 12 );
++C_ASSERT( offsetof(struct set_named_pipe_dir_pos_request, pos) == 16 );
++C_ASSERT( sizeof(struct set_named_pipe_dir_pos_request) == 24 );
+ C_ASSERT( offsetof(struct flush_request, async) == 16 );
+ C_ASSERT( sizeof(struct flush_request) == 56 );
+ C_ASSERT( offsetof(struct flush_reply, event) == 8 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index dfe8f3e..a17b2e6 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -718,6 +718,28 @@ static void dump_get_directory_cache_entry_reply( const struct get_directory_cac
+     dump_varargs_ints( ", free=", cur_size );
+ }
+ 
++static void dump_query_named_pipe_dir_request( const struct query_named_pipe_dir_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", restart=%d", req->restart );
++    dump_varargs_unicode_str( ", mask=", cur_size );
++}
++
++static void dump_query_named_pipe_dir_reply( const struct query_named_pipe_dir_reply *req )
++{
++    fprintf( stderr, " pos=%08x", req->pos );
++    fprintf( stderr, ", fresh=%d", req->fresh );
++    fprintf( stderr, ", mask_len=%u", req->mask_len );
++    fprintf( stderr, ", total=%u", req->total );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_set_named_pipe_dir_pos_request( const struct set_named_pipe_dir_pos_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", pos=%08x", req->pos );
++}
++
+ static void dump_flush_request( const struct flush_request *req )
+ {
+     dump_async_data( " async=", &req->async );
+@@ -3585,6 +3607,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_handle_fd_request,
+     (dump_func)dump_get_handle_mach_port_request,
+     (dump_func)dump_get_directory_cache_entry_request,
++    (dump_func)dump_query_named_pipe_dir_request,
++    (dump_func)dump_set_named_pipe_dir_pos_request,
+     (dump_func)dump_flush_request,
+     (dump_func)dump_get_file_info_request,
+     (dump_func)dump_set_file_info_request,
+@@ -3896,6 +3920,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_handle_fd_reply,
+     (dump_func)dump_get_handle_mach_port_reply,
+     (dump_func)dump_get_directory_cache_entry_reply,
++    (dump_func)dump_query_named_pipe_dir_reply,
++    NULL,
+     (dump_func)dump_flush_reply,
+     (dump_func)dump_get_file_info_reply,
+     (dump_func)dump_set_file_info_reply,
+@@ -4207,6 +4233,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "get_handle_fd",
+     "get_handle_mach_port",
+     "get_directory_cache_entry",
++    "query_named_pipe_dir",
++    "set_named_pipe_dir_pos",
+     "flush",
+     "get_file_info",
+     "set_file_info",
+-- 
+2.56.1
+

@@ -1,0 +1,148 @@
+From b0d3f1d6e82b51a22ab2c2c4b479d72c62ea67ac Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:15:28 +0000
+Subject: [PATCH] wminet_utils: Implement GetDemultiplexedStub.
+
+.NET's System.Management (ManagementEventWatcher) calls GetDemultiplexedStub
+to get an IWbemObjectSink for WMI event delivery; Wine's stub returned
+E_NOTIMPL and the app crashed. Return a forwarder sink that hands each
+indicated object to .NET's event source.
+---
+ dlls/wminet_utils/main.c            | 110 ++++++++++++++++++++++++++++
+ dlls/wminet_utils/wminet_utils.spec |   2 +-
+ 2 files changed, 111 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wminet_utils/main.c b/dlls/wminet_utils/main.c
+index 6b1450d..eb4586b 100644
+--- a/dlls/wminet_utils/main.c
++++ b/dlls/wminet_utils/main.c
+@@ -230,3 +230,113 @@ IErrorInfo* WINAPI wminet_utils_GetErrorInfo(void)
+ 
+     return error_info;
+ }
++
++/* .NET's System.Management hands GetDemultiplexedStub its event source, a COM
++ * object implementing the private IWmiEventSource interface (one object per
++ * Indicate call), and expects back an IWbemObjectSink to give WMI. On Windows
++ * that is an unsecured-apartment stub, so the out-of-process WMI service can
++ * call in; wbemprox runs in-process, so a plain forwarder serves. It splits
++ * WMI's batched Indicate into one call per object - the "demultiplexing". */
++
++DEFINE_GUID(IID_IWmiEventSource, 0x87a5ad68, 0xa38a, 0x43ef, 0xac, 0xa9, 0xef, 0xe9, 0x10, 0xe5, 0xd2, 0x4c);
++
++typedef struct IWmiEventSource IWmiEventSource;
++typedef struct
++{
++    HRESULT (WINAPI *QueryInterface)(IWmiEventSource *, REFIID, void **);
++    ULONG (WINAPI *AddRef)(IWmiEventSource *);
++    ULONG (WINAPI *Release)(IWmiEventSource *);
++    void (WINAPI *Indicate)(IWmiEventSource *, IWbemClassObject *);
++    void (WINAPI *SetStatus)(IWmiEventSource *, LONG, HRESULT, BSTR, IWbemClassObject *);
++} IWmiEventSourceVtbl;
++struct IWmiEventSource { const IWmiEventSourceVtbl *lpVtbl; };
++
++struct demux_sink
++{
++    IWbemObjectSink IWbemObjectSink_iface;
++    LONG refs;
++    IWmiEventSource *source;
++};
++
++static inline struct demux_sink *impl_from_IWbemObjectSink(IWbemObjectSink *iface)
++{
++    return CONTAINING_RECORD(iface, struct demux_sink, IWbemObjectSink_iface);
++}
++
++static HRESULT WINAPI demux_sink_QueryInterface(IWbemObjectSink *iface, REFIID riid, void **out)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IWbemObjectSink))
++    {
++        *out = iface;
++        IWbemObjectSink_AddRef(iface);
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI demux_sink_AddRef(IWbemObjectSink *iface)
++{
++    return InterlockedIncrement(&impl_from_IWbemObjectSink(iface)->refs);
++}
++
++static ULONG WINAPI demux_sink_Release(IWbemObjectSink *iface)
++{
++    struct demux_sink *sink = impl_from_IWbemObjectSink(iface);
++    LONG refs = InterlockedDecrement(&sink->refs);
++    if (!refs)
++    {
++        sink->source->lpVtbl->Release(sink->source);
++        free(sink);
++    }
++    return refs;
++}
++
++static HRESULT WINAPI demux_sink_Indicate(IWbemObjectSink *iface, LONG count, IWbemClassObject **objects)
++{
++    struct demux_sink *sink = impl_from_IWbemObjectSink(iface);
++    LONG i;
++    TRACE("%p, %ld, %p\n", iface, count, objects);
++    for (i = 0; i < count; i++) sink->source->lpVtbl->Indicate(sink->source, objects[i]);
++    return WBEM_S_NO_ERROR;
++}
++
++static HRESULT WINAPI demux_sink_SetStatus(IWbemObjectSink *iface, LONG flags, HRESULT hr, BSTR param,
++                                           IWbemClassObject *object)
++{
++    struct demux_sink *sink = impl_from_IWbemObjectSink(iface);
++    TRACE("%p, %#lx, %#lx, %s, %p\n", iface, flags, hr, debugstr_w(param), object);
++    sink->source->lpVtbl->SetStatus(sink->source, flags, hr, param, object);
++    return WBEM_S_NO_ERROR;
++}
++
++static const IWbemObjectSinkVtbl demux_sink_vtbl =
++{
++    demux_sink_QueryInterface,
++    demux_sink_AddRef,
++    demux_sink_Release,
++    demux_sink_Indicate,
++    demux_sink_SetStatus,
++};
++
++HRESULT WINAPI GetDemultiplexedStub(IUnknown *object, BOOL is_local, IUnknown **stub)
++{
++    struct demux_sink *sink;
++    IWmiEventSource *source;
++    HRESULT hr;
++
++    TRACE("%p, %d, %p\n", object, is_local, stub);
++    if (!object || !stub) return E_POINTER;
++    hr = IUnknown_QueryInterface(object, &IID_IWmiEventSource, (void **)&source);
++    if (FAILED(hr)) return hr;
++    if (!(sink = malloc(sizeof(*sink))))
++    {
++        source->lpVtbl->Release(source);
++        return E_OUTOFMEMORY;
++    }
++    sink->IWbemObjectSink_iface.lpVtbl = &demux_sink_vtbl;
++    sink->refs = 1;
++    sink->source = source;
++    *stub = (IUnknown *)&sink->IWbemObjectSink_iface;
++    return S_OK;
++}
+diff --git a/dlls/wminet_utils/wminet_utils.spec b/dlls/wminet_utils/wminet_utils.spec
+index 9695332..1caa49d 100644
+--- a/dlls/wminet_utils/wminet_utils.spec
++++ b/dlls/wminet_utils/wminet_utils.spec
+@@ -20,7 +20,7 @@
+ @ stdcall ExecQueryWmi(wstr wstr long ptr ptr long long ptr wstr wstr wstr)
+ @ stdcall Get(long ptr wstr long ptr ptr ptr)
+ @ stdcall GetCurrentApartmentType(long ptr ptr)
+-@ stub GetDemultiplexedStub
++@ stdcall GetDemultiplexedStub(ptr long ptr)
+ @ stdcall GetErrorInfo() wminet_utils_GetErrorInfo
+ @ stdcall GetMethod(long ptr wstr long ptr ptr)
+ @ stub GetMethodOrigin
+-- 
+2.56.1
+

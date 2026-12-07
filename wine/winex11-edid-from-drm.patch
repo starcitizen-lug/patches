@@ -1,0 +1,116 @@
+From 00700a988c520202b718c9979b2edaaeedac29b0 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:15:28 +0000
+Subject: [PATCH] winex11.drv: Read the monitor EDID from DRM when XRandR has none.
+
+XWayland doesn't expose the EDID output property, so Wine reported no
+monitor identity or physical size. XWayland names outputs after DRM
+connectors, so fall back to /sys/class/drm/card*-<output>/edid. Apps get real
+monitor names and sizes; also fixes DXVK's "readMonitorEdidFromKey: Failed
+to get EDID reg key size".
+---
+ dlls/winex11.drv/xrandr.c | 60 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 57 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winex11.drv/xrandr.c b/dlls/winex11.drv/xrandr.c
+index b147b95..5a5a930 100644
+--- a/dlls/winex11.drv/xrandr.c
++++ b/dlls/winex11.drv/xrandr.c
+@@ -26,6 +26,12 @@
+ 
+ #include "config.h"
+ 
++#include <dirent.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <unistd.h>
++
+ #include <assert.h>
+ #include <X11/Xlib.h>
+ #ifdef HAVE_X11_EXTENSIONS_XRANDR_H
+@@ -531,7 +537,49 @@ static void get_screen_size( XRRScreenResources *resources, unsigned int *width,
+     }
+ }
+ 
+-static unsigned int get_edid( RROutput output, unsigned char **prop )
++/* XWayland gives its outputs the compositor's connector names (DP-1, HDMI-A-1...)
++ * but no EDID property; the kernel has the EDID under the same connector name. */
++static unsigned int get_edid_from_drm( const char *name, unsigned char **prop )
++{
++    char path[PATH_MAX];
++    unsigned char *edid;
++    struct dirent *de;
++    size_t name_len;
++    ssize_t size;
++    DIR *dir;
++    int fd;
++
++    *prop = NULL;
++    if (!name || !*name || !(dir = opendir( "/sys/class/drm" ))) return 0;
++    name_len = strlen( name );
++    while ((de = readdir( dir )))
++    {
++        /* entries are "card<N>-<connector>" */
++        const char *dash = strchr( de->d_name, '-' );
++        if (strncmp( de->d_name, "card", 4 ) || !dash || strlen( dash + 1 ) != name_len ||
++            strcmp( dash + 1, name )) continue;
++        snprintf( path, sizeof(path), "/sys/class/drm/%s/edid", de->d_name );
++        if ((fd = open( path, O_RDONLY )) == -1) continue;
++        if ((edid = malloc( 32768 )))
++        {
++            size = read( fd, edid, 32768 );
++            if (size >= 128)
++            {
++                close( fd );
++                closedir( dir );
++                TRACE( "EDID for output %s from %s, %zd bytes.\n", name, path, size );
++                *prop = edid;
++                return size;
++            }
++            free( edid );
++        }
++        close( fd );
++    }
++    closedir( dir );
++    return 0;
++}
++
++static unsigned int get_edid( RROutput output, const char *name, unsigned char **prop )
+ {
+     int result, actual_format;
+     unsigned long bytes_after, len;
+@@ -545,7 +593,12 @@ static unsigned int get_edid( RROutput output, unsigned char **prop )
+     {
+         WARN("Could not retrieve EDID property for output %#lx.\n", output);
+         *prop = NULL;
+-        return 0;
++        len = 0;
++    }
++    if (!len)
++    {
++        if (*prop) XFree( *prop );
++        len = get_edid_from_drm( name, prop );  /* freed with XFree, which is free() */
+     }
+     return len;
+ }
+@@ -1106,7 +1159,7 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+     /* Inactive but attached monitor, no need to check for mirrored/replica monitors */
+     if (!output_info->crtc || !crtc_info->mode)
+     {
+-        monitors[monitor_count].edid_len = get_edid( adapter_id, &monitors[monitor_count].edid );
++        monitors[monitor_count].edid_len = get_edid( adapter_id, output_info->name, &monitors[monitor_count].edid );
+         monitor_count = 1;
+     }
+     /* Active monitors, need to find other monitors with the same coordinates as mirrored */
+@@ -1157,6 +1210,7 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+                         primary_index = monitor_count;
+ 
+                     monitors[monitor_count].edid_len = get_edid( screen_resources->outputs[i],
++                                                                 enum_output_info->name,
+                                                                  &monitors[monitor_count].edid );
+                     monitor_count++;
+                 }
+-- 
+2.56.1
+

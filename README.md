@@ -62,3 +62,19 @@ Vulkan fails to initialize for some Nvidia users on the r.LinuxWINEOverride = 1 
   - Enable HideWineExports to trigger the DX12 present mode through VKD3D-Proton
 - reg_show_wine
   - Disable HideWineExports when switching back to normal lug-wine from lug-wine-experimental
+
+<br/>
+
+**Tobii Game Hub (Tracker 6) support**
+
+Lets the official Tobii Game Hub run in a Star Citizen prefix, with the game getting head and eye tracking from it. Generic Wine fixes, no Tobii code. Patches 2 and 3 apply to the X11 driver, so they need `Graphics=x11` with `default-to-wayland`.
+- named-pipe-listing
+  - `FindFirstFile("\\.\pipe\*")` lists pipes. Tobii's software and the game's Tobii integration discover the tracker this way. Bumps the server protocol
+- winex11-edid-from-drm
+  - Read the monitor EDID from `/sys/class/drm` when XWayland provides none, giving apps real monitor names and sizes. Also fixes DXVK's `readMonitorEdidFromKey` error
+- winex11-layered-offscreen-client-surface
+  - Fixes black or flickering WPF windows that use AllowsTransparency
+- devenum-pnp-monikers
+  - DirectShow can bind to a camera by its `@device:pnp:` device path
+- wminet_utils-GetDemultiplexedStub
+  - .NET `ManagementEventWatcher` works instead of crashing the app
