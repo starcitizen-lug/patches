@@ -67,7 +67,7 @@ Vulkan fails to initialize for some Nvidia users on the r.LinuxWINEOverride = 1 
 
 **Tobii Game Hub (Tracker 6) support**
 
-Lets the official Tobii Game Hub run in a Star Citizen prefix, with the game getting head and eye tracking from it. Generic Wine fixes, no Tobii code. Apply after the current patch list; tested on 11.23 and 12.0-rc1 (X11 driver, XWayland).
+Lets the official Tobii Game Hub run in a Star Citizen prefix, with the game getting head and eye tracking from it. Generic Wine fixes, no Tobii code. Apply after the current patch list. Tested end to end on 11.23 (X11 driver, XWayland); apply and build on 12.0-rc1.
 - named-pipe-listing
   - `FindFirstFile("\\.\pipe\*")` and `NtQueryDirectoryFile` on the pipe root list pipes, matching Windows (conformance tests included, run on Windows). Tobii's software and the game's Tobii integration discover the tracker this way. Changes the server protocol
 - layered-window-gl-content
