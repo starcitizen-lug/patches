@@ -1,0 +1,43 @@
+Make sure the Wine create info structs are found even if they're not first.
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 08c9066..7670e8c 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -601,7 +601,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
+ {
+     PFN_native_vkCreateInstance native_create_instance = NULL;
+     void *native_create_instance_context = NULL;
+-    VkCreateInfoWineInstanceCallback *callback;
++    const VkCreateInfoWineInstanceCallback *callback;
+     VkInstanceCreateInfo *create_info = (VkInstanceCreateInfo *)client_create_info; /* cast away const, chain has been copied in the thunks */
+     VkInstance host_instance = VK_NULL_HANDLE, client_instance = *client_instance_ptr;
+     struct vulkan_physical_device *physical_devices;
+@@ -617,8 +617,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
+     list_init( &instance->utils_messengers );
+     list_init( &instance->report_callbacks );
+ 
+-    if ((callback = (VkCreateInfoWineInstanceCallback *)create_info->pNext)
+-            && callback->sType == VK_STRUCTURE_TYPE_CREATE_INFO_WINE_INSTANCE_CALLBACK)
++    if ((callback = find_next_struct(create_info->pNext, VK_STRUCTURE_TYPE_CREATE_INFO_WINE_INSTANCE_CALLBACK)))
+     {
+         native_create_instance = (void *)(UINT_PTR)callback->native_create_callback;
+         native_create_instance_context = (void *)(UINT_PTR)callback->context;
+@@ -830,7 +829,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device,
+ 
+     PFN_native_vkCreateDevice native_create_device = NULL;
+     void *native_create_device_context = NULL;
+-    VkCreateInfoWineDeviceCallback *callback;
++    const VkCreateInfoWineDeviceCallback *callback;
+ 
+     if (TRACE_ON(vulkan))
+     {
+@@ -847,8 +846,7 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device,
+     if (!(device = calloc( 1, offsetof(struct vulkan_device, queues[queue_count]) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     device->extensions = client_device->extensions;
+ 
+-    if ((callback = (VkCreateInfoWineDeviceCallback *)create_info->pNext)
+-            && callback->sType == VK_STRUCTURE_TYPE_CREATE_INFO_WINE_DEVICE_CALLBACK)
++    if ((callback = find_next_struct(create_info->pNext, VK_STRUCTURE_TYPE_CREATE_INFO_WINE_DEVICE_CALLBACK)))
+     {
+         native_create_device = (void *)(UINT_PTR)callback->native_create_callback;
+         native_create_device_context = (void *)(UINT_PTR)callback->context;
