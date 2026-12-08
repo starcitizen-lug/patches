@@ -1,22 +1,23 @@
-From b0d3f1d6e82b51a22ab2c2c4b479d72c62ea67ac Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 21:15:28 +0000
+Date: Mon, 7 Dec 2026 23:03:55 +0000
 Subject: [PATCH] wminet_utils: Implement GetDemultiplexedStub.
 
 .NET's System.Management (ManagementEventWatcher) calls GetDemultiplexedStub
-to get an IWbemObjectSink for WMI event delivery; Wine's stub returned
-E_NOTIMPL and the app crashed. Return a forwarder sink that hands each
-indicated object to .NET's event source.
+with its event source and expects an IWbemObjectSink to pass to WMI; Wine's
+stub returned E_NOTIMPL and .NET threw, crashing apps that watch WMI
+events. Return a sink that forwards Indicate (one call per object) and
+SetStatus to the .NET event source.
 ---
- dlls/wminet_utils/main.c            | 110 ++++++++++++++++++++++++++++
+ dlls/wminet_utils/main.c            | 117 ++++++++++++++++++++++++++++
  dlls/wminet_utils/wminet_utils.spec |   2 +-
- 2 files changed, 111 insertions(+), 1 deletion(-)
+ 2 files changed, 118 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/wminet_utils/main.c b/dlls/wminet_utils/main.c
-index 6b1450d..eb4586b 100644
+index 6b1450d..a61f523 100644
 --- a/dlls/wminet_utils/main.c
 +++ b/dlls/wminet_utils/main.c
-@@ -230,3 +230,113 @@ IErrorInfo* WINAPI wminet_utils_GetErrorInfo(void)
+@@ -230,3 +230,120 @@ IErrorInfo* WINAPI wminet_utils_GetErrorInfo(void)
  
      return error_info;
  }
@@ -61,19 +62,24 @@ index 6b1450d..eb4586b 100644
 +        IWbemObjectSink_AddRef(iface);
 +        return S_OK;
 +    }
++    WARN("%s not implemented\n", debugstr_guid(riid));
 +    *out = NULL;
 +    return E_NOINTERFACE;
 +}
 +
 +static ULONG WINAPI demux_sink_AddRef(IWbemObjectSink *iface)
 +{
-+    return InterlockedIncrement(&impl_from_IWbemObjectSink(iface)->refs);
++    struct demux_sink *sink = impl_from_IWbemObjectSink(iface);
++    LONG refs = InterlockedIncrement(&sink->refs);
++    TRACE("%p increasing refcount to %ld\n", sink, refs);
++    return refs;
 +}
 +
 +static ULONG WINAPI demux_sink_Release(IWbemObjectSink *iface)
 +{
 +    struct demux_sink *sink = impl_from_IWbemObjectSink(iface);
 +    LONG refs = InterlockedDecrement(&sink->refs);
++    TRACE("%p decreasing refcount to %ld\n", sink, refs);
 +    if (!refs)
 +    {
 +        sink->source->lpVtbl->Release(sink->source);
@@ -116,7 +122,9 @@ index 6b1450d..eb4586b 100644
 +    HRESULT hr;
 +
 +    TRACE("%p, %d, %p\n", object, is_local, stub);
-+    if (!object || !stub) return E_POINTER;
++    if (!stub) return E_POINTER;
++    *stub = NULL;
++    if (!object) return E_POINTER;
 +    hr = IUnknown_QueryInterface(object, &IID_IWmiEventSource, (void **)&source);
 +    if (FAILED(hr)) return hr;
 +    if (!(sink = malloc(sizeof(*sink))))
@@ -143,6 +151,3 @@ index 9695332..1caa49d 100644
  @ stdcall GetErrorInfo() wminet_utils_GetErrorInfo
  @ stdcall GetMethod(long ptr wstr long ptr ptr)
  @ stub GetMethodOrigin
--- 
-2.56.1
-

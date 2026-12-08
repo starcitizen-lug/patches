@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:06:07 +0000
+Subject: [PATCH] winex11.drv: Don't re-request the rect of a WM-managed
+ fullscreen window.
+
+KWin with fractional scaling sizes fullscreen windows a pixel taller than
+the monitor. window_update_client_config already ignores such changes
+while the window stays fullscreen on the same monitors, but
+window_set_config requested the Win32 rect again on every window update,
+so the window manager and Wine kept reconfiguring the window (over 20
+requests a second for windows updated every frame). Keep the WM's rect
+when it differs by no more than a couple of pixels and the window stays
+fullscreen on the same monitors; larger changes are requested as before.
+---
+ dlls/winex11.drv/window.c | 43 +++++++++++++++++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 1411401..df10350 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1424,6 +1424,24 @@ void window_clear_padding( struct x11drv_win_data *data )
+     }
+ }
+ 
++/* whether two rects differ by no more than a WM's rounding, edge by edge */
++static BOOL is_rect_nearly_equal( const RECT *rect, const RECT *other )
++{
++    return abs( rect->left - other->left ) <= 2 && abs( rect->top - other->top ) <= 2 &&
++           abs( rect->right - other->right ) <= 2 && abs( rect->bottom - other->bottom ) <= 2;
++}
++
++/* whether two rects cover exactly the same monitors as fullscreen windows */
++static BOOL is_same_fullscreen_placement( const RECT *rect, const RECT *other )
++{
++    unsigned long generation, other_generation;
++    long monitors[4], other_monitors[4];
++
++    return xinerama_get_fullscreen_monitors( rect, &generation, monitors ) &&
++           xinerama_get_fullscreen_monitors( other, &other_generation, other_monitors ) &&
++           !memcmp( monitors, other_monitors, sizeof(monitors) );
++}
++
+ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL above )
+ {
+     const RECT *old_rect = &data->pending_state.rect;
+@@ -1442,6 +1460,20 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+     data->desired_state.above = above;
+     if (data->state_locks) return; /* win32 state is being updated, delay the change */
+     if (!data->whole_window) return; /* no window, nothing to update */
++
++    /* The WM may size a fullscreen window slightly differently from the monitor (KWin with
++     * fractional scaling makes it a pixel taller), and window_update_client_config ignores
++     * that on the way in; don't request our rect back on every window update. */
++    if (data->managed && (data->current_state.net_wm_state & (1 << NET_WM_STATE_FULLSCREEN)) &&
++        !EqualRect( new_rect, &data->current_state.rect ) &&
++        is_rect_nearly_equal( new_rect, &data->current_state.rect ) &&
++        is_same_fullscreen_placement( new_rect, &data->current_state.rect ))
++    {
++        TRACE( "window %p/%lx, keeping WM fullscreen rect %s instead of %s\n", data->hwnd, data->whole_window,
++               wine_dbgstr_rect(&data->current_state.rect), wine_dbgstr_rect(new_rect) );
++        *new_rect = data->current_state.rect;
++    }
++
+     if (EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
+     if (window_needs_config_change_delay( data ))
+     {
+@@ -1764,8 +1796,6 @@ static UINT window_update_client_config( struct x11drv_win_data *data )
+ {
+     static const UINT fullscreen_mask = (1 << NET_WM_STATE_MAXIMIZED) | (1 << NET_WM_STATE_FULLSCREEN);
+     RECT rect, old_rect = data->rects.window, new_rect;
+-    unsigned long old_generation, generation;
+-    long old_monitors[4], monitors[4];
+     UINT flags;
+ 
+     if (!data->managed) return 0; /* unmanaged windows are managed by the Win32 side */
+@@ -1782,13 +1812,8 @@ static UINT window_update_client_config( struct x11drv_win_data *data )
+      * rect. If the application sets a visible rect slightly larger than the monitor rect and insists
+      * on changing to the rect that it previously set when the rect is changed by the WM, then the
+      * window rect will be repeatedly changed by the WM and the application, causing a flickering effect */
+-    if (data->is_fullscreen)
+-    {
+-        if (xinerama_get_fullscreen_monitors( &data->rects.visible, &old_generation, old_monitors )
+-            && xinerama_get_fullscreen_monitors( &data->current_state.rect, &generation, monitors )
+-            && !memcmp( old_monitors, monitors, sizeof(monitors) ))
+-            return 0;
+-    }
++    if (data->is_fullscreen && is_same_fullscreen_placement( &data->rects.visible, &data->current_state.rect ))
++        return 0;
+ 
+     flags = SWP_NOACTIVATE | SWP_NOZORDER;
+     rect = new_rect = window_rect_from_visible( &data->rects, data->current_state.rect );

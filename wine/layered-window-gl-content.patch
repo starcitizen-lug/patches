@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:03:55 +0000
+Subject: [PATCH] winex11.drv, server: Show UpdateLayeredWindow content
+ with GL/Vulkan rendering.
+
+WPF windows with AllowsTransparency=True are layered windows without
+SetLayeredWindowAttributes whose content comes from
+UpdateLayeredWindowIndirect, but they also get a D3D swap chain. Two things
+then hid that content:
+
+- the swap chain's pixel format made the server subtract the client area
+  from the window's surface region, leaving it empty, so the layered
+  content was clipped away entirely (black window);
+- winex11 attached an onscreen GL/Vulkan client window on top of it
+  (flickering or black under XWayland).
+
+Keep the client area in the surface region of such windows, and render
+GL/Vulkan offscreen for them; presents are still copied into the window.
+The winex11 check preserves the thread's last error.
+---
+ dlls/winex11.drv/init.c | 14 ++++++++++++++
+ server/window.c         |  5 ++++-
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index 6039202..77841fd 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -220,10 +220,24 @@ static BOOL needs_client_window_clipping( HWND hwnd )
+     return ret > 0;
+ }
+ 
++/* layered windows without SetLayeredWindowAttributes, i.e. using UpdateLayeredWindow */
++static BOOL is_update_layered_window( HWND hwnd )
++{
++    DWORD error;
++    BOOL ret;
++
++    if (!(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED)) return FALSE;
++    error = RtlGetLastWin32Error();
++    ret = !NtUserGetLayeredWindowAttributes( hwnd, NULL, NULL, NULL );
++    RtlSetLastWin32Error( error );
++    return ret;
++}
++
+ static BOOL needs_offscreen_rendering( HWND hwnd, BOOL raw )
+ {
+     if (!raw && NtUserGetDpiForWindow( hwnd ) != NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI )) return TRUE; /* needs DPI scaling */
+     if (NtUserGetAncestor( hwnd, GA_PARENT ) != NtUserGetDesktopWindow()) return TRUE; /* child window, needs compositing */
++    if (is_update_layered_window( hwnd )) return TRUE; /* keep GL/Vulkan from covering the layered content */
+     if (NtUserGetWindowRelative( hwnd, GW_CHILD )) return needs_client_window_clipping( hwnd ); /* window has children, needs compositing */
+     return FALSE;
+ }
+diff --git a/server/window.c b/server/window.c
+index 086a77b..b2be43c 100644
+--- a/server/window.c
++++ b/server/window.c
+@@ -1444,7 +1444,10 @@ static struct region *get_surface_region( struct window *win )
+     set_region_rect( clip, &win->client_rect );
+     if (win->win_region && !intersect_window_region( clip, win )) goto error;
+ 
+-    if ((win->paint_flags & PAINT_HAS_PIXEL_FORMAT) && !subtract_region( region, region, clip ))
++    /* layered windows without SetLayeredWindowAttributes show what UpdateLayeredWindow
++     * supplies, even if they also have a pixel format for GL/Vulkan rendering */
++    if ((win->paint_flags & PAINT_HAS_PIXEL_FORMAT) && !(is_layered( win ) && !win->is_layered) &&
++        !subtract_region( region, region, clip ))
+         goto error;
+ 
+     /* clip children */

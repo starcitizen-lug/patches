@@ -1,29 +1,33 @@
-From 85577c41d44d56d01a26bb196bfecc635210701a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
-Date: Mon, 7 Dec 2026 21:15:28 +0000
+Date: Mon, 7 Dec 2026 23:03:55 +0000
 Subject: [PATCH] devenum: Support @device:pnp: monikers.
 
-Parse and bind "@device:pnp:<device interface path>" display names, reading
-CLSID and FriendlyName from the interface's "Device Parameters" key via
-setupapi, so DirectShow can bind a filter for a specific camera.
+Parse and bind "@device:pnp:<device interface path>" display names, as
+Windows uses for capture devices, reading CLSID and FriendlyName from the
+interface's "Device Parameters" key, so DirectShow can bind a filter for a
+specific camera (and e.g. IAMCameraControl on it). setupapi is
+delay-loaded, as only this path uses it.
 ---
  dlls/devenum/Makefile.in        |  2 +-
  dlls/devenum/devenum_private.h  |  4 +-
- dlls/devenum/mediacatenum.c     | 68 +++++++++++++++++++++++++++++++--
- dlls/devenum/parsedisplayname.c | 11 +++++-
- 4 files changed, 78 insertions(+), 7 deletions(-)
+ dlls/devenum/mediacatenum.c     | 76 +++++++++++++++++++++++++++++----
+ dlls/devenum/parsedisplayname.c | 11 ++++-
+ dlls/devenum/tests/devenum.c    | 50 ++++++++++++++++++++++
+ 5 files changed, 131 insertions(+), 12 deletions(-)
 
 diff --git a/dlls/devenum/Makefile.in b/dlls/devenum/Makefile.in
-index 63363c4..e634667 100644
+index 63363c4..1d2c26e 100644
 --- a/dlls/devenum/Makefile.in
 +++ b/dlls/devenum/Makefile.in
-@@ -1,5 +1,5 @@
+@@ -1,6 +1,6 @@
  MODULE    = devenum.dll
--IMPORTS   = dmoguids strmiids uuid ole32 oleaut32 avicap32 winmm user32 advapi32 dsound msdmo
-+IMPORTS   = dmoguids strmiids uuid ole32 oleaut32 avicap32 winmm user32 advapi32 dsound msdmo setupapi
- DELAYIMPORTS = msvfw32
+ IMPORTS   = dmoguids strmiids uuid ole32 oleaut32 avicap32 winmm user32 advapi32 dsound msdmo
+-DELAYIMPORTS = msvfw32
++DELAYIMPORTS = msvfw32 setupapi
  
  VER_FILEDESCRIPTION_STR = "Wine Device Enumerator Library"
+ VER_PRODUCTVERSION      = 6,5,1,902
 diff --git a/dlls/devenum/devenum_private.h b/dlls/devenum/devenum_private.h
 index 0fd8b7b..6b703b4 100644
 --- a/dlls/devenum/devenum_private.h
@@ -54,7 +58,7 @@ index 0fd8b7b..6b703b4 100644
  
  extern ICreateDevEnum devenum_factory;
 diff --git a/dlls/devenum/mediacatenum.c b/dlls/devenum/mediacatenum.c
-index 7ba370a..adb5fb8 100644
+index 7ba370a..8954524 100644
 --- a/dlls/devenum/mediacatenum.c
 +++ b/dlls/devenum/mediacatenum.c
 @@ -23,6 +23,7 @@
@@ -135,16 +139,27 @@ index 7ba370a..adb5fb8 100644
          return E_ACCESSDENIED;
  
      case DEVICE_FILTER:
-@@ -719,6 +758,8 @@ static HRESULT WINAPI moniker_GetDisplayName(IMoniker *iface, IBindCtx *pbc,
-             wcscpy(buffer, L"@device:sw:");
-         else if (This->type == DEVICE_CODEC)
-             wcscpy(buffer, L"@device:cm:");
-+        else if (This->type == DEVICE_PNP)
-+            wcscpy(buffer, L"@device:pnp:");
+@@ -711,14 +750,14 @@ static HRESULT WINAPI moniker_GetDisplayName(IMoniker *iface, IBindCtx *pbc,
+     }
+     else
+     {
+-        buffer = CoTaskMemAlloc((11 + (This->has_class ? CHARS_IN_GUID : 0)
++        const WCHAR *prefix = This->type == DEVICE_FILTER ? L"@device:sw:"
++                : This->type == DEVICE_CODEC ? L"@device:cm:" : L"@device:pnp:";
++
++        buffer = CoTaskMemAlloc((wcslen(prefix) + (This->has_class ? CHARS_IN_GUID : 0)
+                 + wcslen(This->name) + 1) * sizeof(WCHAR));
+         if (!buffer) return E_OUTOFMEMORY;
+ 
+-        if (This->type == DEVICE_FILTER)
+-            wcscpy(buffer, L"@device:sw:");
+-        else if (This->type == DEVICE_CODEC)
+-            wcscpy(buffer, L"@device:cm:");
++        wcscpy(buffer, prefix);
  
          if (This->has_class)
          {
-@@ -796,6 +837,25 @@ struct moniker *filter_moniker_create(const GUID *class, const WCHAR *name)
+@@ -796,6 +835,25 @@ struct moniker *filter_moniker_create(const GUID *class, const WCHAR *name)
      return object;
  }
  
@@ -198,6 +213,71 @@ index 477f2f3..c65a857 100644
      {
          lstrcpynW(buffer, name, CHARS_IN_GUID);
          if (FAILED(CLSIDFromString(buffer, &clsid)))
--- 
-2.56.1
-
+diff --git a/dlls/devenum/tests/devenum.c b/dlls/devenum/tests/devenum.c
+index 5caf942..2efd3b4 100644
+--- a/dlls/devenum/tests/devenum.c
++++ b/dlls/devenum/tests/devenum.c
+@@ -1206,6 +1206,55 @@ static void test_video_input(void)
+     ICreateDevEnum_Release(create_devenum);
+ }
+ 
++static void test_pnp_moniker(void)
++{
++    static const WCHAR path[] = L"\\\\?\\root#wine_test_pnp#0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global";
++    IParseDisplayName *parser;
++    IMoniker *mon, *mon2;
++    IPropertyBag *prop_bag;
++    WCHAR buffer[200];
++    VARIANT var;
++    HRESULT hr;
++
++    hr = CoCreateInstance(&CLSID_CDeviceMoniker, NULL, CLSCTX_INPROC, &IID_IParseDisplayName, (void **)&parser);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    /* a device interface path, without a class */
++    wcscpy(buffer, L"@device:pnp:");
++    wcscat(buffer, path);
++    mon = check_display_name(parser, buffer);
++    mon2 = check_display_name(parser, buffer);
++    hr = IMoniker_IsEqual(mon, mon2);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    IMoniker_Release(mon2);
++
++    hr = IMoniker_BindToStorage(mon, NULL, NULL, &IID_IPropertyBag, (void **)&prop_bag);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    if (hr == S_OK)
++    {
++        VariantInit(&var);
++        hr = IPropertyBag_Read(prop_bag, L"DevicePath", &var, NULL);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        if (hr == S_OK)
++            ok(!wcsicmp(V_BSTR(&var), path), "Got path %s.\n", wine_dbgstr_w(V_BSTR(&var)));
++        VariantClear(&var);
++
++        /* the interface doesn't exist, so it has no Device Parameters */
++        hr = IPropertyBag_Read(prop_bag, L"FriendlyName", &var, NULL);
++        trace("FriendlyName of a missing device: hr %#lx\n", hr);
++        VariantClear(&var);
++        IPropertyBag_Release(prop_bag);
++    }
++    IMoniker_Release(mon);
++
++    /* longer than the other prefixes, with a long path: GetDisplayName must not overflow */
++    wcscpy(buffer, L"@device:pnp:\\\\?\\usb#vid_0000&pid_0000&mi_00#1&2345678&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global");
++    mon = check_display_name(parser, buffer);
++    IMoniker_Release(mon);
++
++    IParseDisplayName_Release(parser);
++}
++
+ START_TEST(devenum)
+ {
+     HRESULT hr;
+@@ -1229,6 +1278,7 @@ START_TEST(devenum)
+     test_midiout();
+     test_vfw();
+     test_video_input();
++    test_pnp_moniker();
+ 
+     CoUninitialize();
+ }

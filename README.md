@@ -67,14 +67,18 @@ Vulkan fails to initialize for some Nvidia users on the r.LinuxWINEOverride = 1 
 
 **Tobii Game Hub (Tracker 6) support**
 
-Lets the official Tobii Game Hub run in a Star Citizen prefix, with the game getting head and eye tracking from it. Generic Wine fixes, no Tobii code. Patches 2 and 3 apply to the X11 driver, so they need `Graphics=x11` with `default-to-wayland`.
+Lets the official Tobii Game Hub run in a Star Citizen prefix, with the game getting head and eye tracking from it. Generic Wine fixes, no Tobii code. Apply after the current patch list; tested on 11.23 and 12.0-rc1 (X11 driver, XWayland).
 - named-pipe-listing
-  - `FindFirstFile("\\.\pipe\*")` lists pipes. Tobii's software and the game's Tobii integration discover the tracker this way. Bumps the server protocol
+  - `FindFirstFile("\\.\pipe\*")` and `NtQueryDirectoryFile` on the pipe root list pipes, matching Windows (conformance tests included, run on Windows). Tobii's software and the game's Tobii integration discover the tracker this way. Changes the server protocol
+- layered-window-gl-content
+  - Fixes black or badly flickering WPF windows that use AllowsTransparency (layered windows with a D3D swap chain)
 - winex11-edid-from-drm
-  - Read the monitor EDID from `/sys/class/drm` when XWayland provides none, giving apps real monitor names and sizes. Also fixes DXVK's `readMonitorEdidFromKey` error
-- winex11-layered-offscreen-client-surface
-  - Fixes black or flickering WPF windows that use AllowsTransparency
+  - Under XWayland, read the monitor EDID from `/sys/class/drm`, giving apps real monitor names and sizes. Also fixes DXVK's `readMonitorEdidFromKey` error
+- winewayland-edid-from-drm
+  - The same for the Wayland driver
+- winex11-fullscreen-config-loop
+  - Stops Wine and KWin (fractional scaling) re-sizing fullscreen windows back and forth on every frame
 - devenum-pnp-monikers
-  - DirectShow can bind to a camera by its `@device:pnp:` device path
+  - DirectShow can bind to a camera by its `@device:pnp:` device path (test included)
 - wminet_utils-GetDemultiplexedStub
   - .NET `ManagementEventWatcher` works instead of crashing the app

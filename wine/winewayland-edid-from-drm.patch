@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:14:21 +0000
+Subject: [PATCH] winewayland.drv: Read the monitor EDID from DRM.
+
+Wayland doesn't expose EDIDs, so monitors had no identity or physical
+size. Compositors name their outputs after the DRM connectors, so read the
+EDID from /sys/class/drm/card<N>-<name>/edid, unless several connected
+connectors share the name, as winex11.drv does under XWayland.
+---
+ dlls/winewayland.drv/display.c | 84 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/dlls/winewayland.drv/display.c b/dlls/winewayland.drv/display.c
+index d80ac09..aec5ad8 100644
+--- a/dlls/winewayland.drv/display.c
++++ b/dlls/winewayland.drv/display.c
+@@ -24,6 +24,13 @@
+ 
+ #include "config.h"
+ 
++#include <dirent.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
+ #include "ntstatus.h"
+ #include "waylanddrv.h"
+ 
+@@ -204,6 +211,80 @@ static void wayland_add_device_source(const struct gdi_device_manager *device_ma
+     device_manager->add_source(output_info->output->name, state_flags, dpi, param);
+ }
+ 
++/* Read a whole sysfs file; returns its size, with the data in a malloc'd buffer. */
++static unsigned int read_sysfs_file(const char *path, unsigned char **data)
++{
++    unsigned char *buf = NULL, *new_buf;
++    size_t size = 0, alloc = 0;
++    ssize_t ret;
++    int fd;
++
++    *data = NULL;
++    if ((fd = open(path, O_RDONLY)) == -1) return 0;
++    for (;;)
++    {
++        if (size == alloc)
++        {
++            if (alloc >= 65536 || !(new_buf = realloc(buf, alloc ? alloc * 2 : 512))) break;
++            buf = new_buf;
++            alloc = alloc ? alloc * 2 : 512;
++        }
++        if ((ret = read(fd, buf + size, alloc - size)) <= 0) break;
++        size += ret;
++    }
++    close(fd);
++    if (!size)
++    {
++        free(buf);
++        return 0;
++    }
++    *data = buf;
++    return size;
++}
++
++/* Wayland doesn't expose the monitor's EDID, but compositors name their outputs after the
++ * DRM connectors (e.g. "DP-1"), so read it from /sys/class/drm/card<N>-<name>/edid. Only use
++ * it when the name identifies one connected connector, i.e. not when several GPUs have one. */
++static unsigned int get_edid_from_drm(const char *name, unsigned char **edid)
++{
++    unsigned char *data, *found = NULL;
++    unsigned int size, found_size = 0, count = 0;
++    char path[PATH_MAX];
++    struct dirent *de;
++    DIR *dir;
++
++    *edid = NULL;
++    if (!name || !*name || !(dir = opendir("/sys/class/drm"))) return 0;
++    while ((de = readdir(dir)))
++    {
++        const char *dash = strchr(de->d_name, '-');
++        if (strncmp(de->d_name, "card", 4) || !dash || strcmp(dash + 1, name)) continue;
++        snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", de->d_name);
++        if ((size = read_sysfs_file(path, &data)) < 128)  /* disconnected connectors have none */
++        {
++            free(data);
++            continue;
++        }
++        if (!count++)
++        {
++            found = data;
++            found_size = size;
++        }
++        else free(data);
++    }
++    closedir(dir);
++
++    if (count > 1)
++    {
++        WARN("%u connected connectors named %s, not using their EDID\n", count, name);
++        free(found);
++        return 0;
++    }
++    if (found) TRACE("EDID for output %s from DRM, %u bytes\n", name, found_size);
++    *edid = found;
++    return found_size;
++}
++
+ static void wayland_add_device_monitor(const struct gdi_device_manager *device_manager,
+                                        void *param, struct output_info *output_info,
+                                        struct output_info *primary)
+@@ -221,7 +302,10 @@ static void wayland_add_device_monitor(const struct gdi_device_manager *device_m
+     TRACE("name=%s rc_monitor=rc_work=%s\n",
+           output_info->output->name, wine_dbgstr_rect(&monitor.rc_monitor));
+ 
++    monitor.edid_len = get_edid_from_drm(output_info->output->name, &monitor.edid);
++
+     device_manager->add_monitor(&monitor, param);
++    free(monitor.edid);
+ }
+ 
+ static void populate_devmode(struct wayland_output_mode *output_mode, DEVMODEW *mode)
