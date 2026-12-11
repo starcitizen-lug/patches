@@ -1,0 +1,15 @@
+Focus the desktop window when keyboard focus is lost.
+Not entirely correct, but helps Star Citizen.
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index 74ff5ff..7308477 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -846,7 +846,7 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
+      * and for any key repetition to stop. */
+     release_all_keys(hwnd);
+ 
+-    /* FIXME: update foreground window as well */
++    NtUserPostMessage(NtUserGetDesktopWindow(), WM_WAYLAND_SET_FOREGROUND, 0, 0);
+ }
+ 
+ static void send_right_control(HWND hwnd, uint32_t state)

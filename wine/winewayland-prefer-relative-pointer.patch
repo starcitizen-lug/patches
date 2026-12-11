@@ -1,10 +1,9 @@
-Once you go relative you never go back.
-Makes mousing around in Star Citizen not do crazy mouse movements.
+Activates relative mode if a pointer warp is done.
 Does mean the cursor position can be offset if the window resizes without losing focus.
 But that can be fixed by unfocusing and focusing the window.
 Also confines the pointer if it's unconfined and a warp was requested.
 diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
-index 0c190a9a4..46cdbe158 100644
+index 0c190a9..cdb0a15 100644
 --- a/dlls/winewayland.drv/wayland_pointer.c
 +++ b/dlls/winewayland.drv/wayland_pointer.c
 @@ -876,7 +876,7 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
@@ -65,19 +64,18 @@ index 0c190a9a4..46cdbe158 100644
      }
      else if (needs_lock)
      {
-@@ -961,11 +970,6 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
-         pointer->accum_x = pointer->accum_y = 0;
-         TRACE("Enabling relative motion\n");
+@@ -952,8 +961,8 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
+         }
      }
--    else if (!needs_relative && pointer->relative_mode)
--    {
--        pointer->relative_mode = FALSE;
--        TRACE("Disabling relative motion\n");
--    }
- }
  
- void wayland_pointer_clear_constraint(void)
-@@ -991,11 +995,6 @@ BOOL WAYLAND_SetCursorPos(INT x, INT y)
+-    needs_relative = !is_visible && pointer->constraint_hwnd &&
+-                     pointer->constraint_hwnd == pointer->focused_hwnd;
++    needs_relative = ((!is_visible || pointer->pending_warp) && pointer->constraint_hwnd &&
++                     pointer->constraint_hwnd == pointer->focused_hwnd);
+ 
+     if (needs_relative && !pointer->relative_mode && pointer->zwp_relative_pointer_v1)
+     {
+@@ -991,11 +1000,6 @@ BOOL WAYLAND_SetCursorPos(INT x, INT y)
      struct wayland_pointer *pointer = &process_wayland.pointer;
  
      pthread_mutex_lock(&pointer->mutex);
@@ -89,7 +87,7 @@ index 0c190a9a4..46cdbe158 100644
      pointer->pending_warp = TRUE;
      pthread_mutex_unlock(&pointer->mutex);
  
-@@ -1038,21 +1037,29 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+@@ -1038,21 +1042,31 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
      {
          if (process_wayland.wp_pointer_warp_v1)
          {
@@ -116,6 +114,8 @@ index 0c190a9a4..46cdbe158 100644
 +                if (pointer->zwp_confined_pointer_v1)
 +                {
 +                    pointer->pending_warp = FALSE;
++                    pointer->relative_mode = TRUE;
++                    pointer->accum_x = pointer->accum_y = 0;
 +                    pthread_mutex_unlock(&pointer->mutex);
 +                    return TRUE;
 +                }
@@ -129,7 +129,7 @@ index 0c190a9a4..46cdbe158 100644
      }
  
      if (wl_surface && hwnd == pointer->constraint_hwnd && pointer->zwp_locked_pointer_v1)
-@@ -1077,6 +1084,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+@@ -1077,6 +1091,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
      wayland_pointer_update_constraint(wl_surface,
                                        (clip && wl_surface) ? &confine_rect : NULL,
                                        FALSE);
