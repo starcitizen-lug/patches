@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:03:55 +0000
+Subject: [PATCH] winex11.drv: Read the monitor EDID from DRM under
+ XWayland.
+
+XWayland doesn't expose the EDID output property, so Wine reported no
+monitor identity or physical size (and DXVK logs "readMonitorEdidFromKey:
+Failed to get EDID reg key size"). XWayland names its outputs after the DRM
+connectors, so when the property is missing under XWayland, read
+/sys/class/drm/card<N>-<output>/edid instead, unless several connected
+connectors share the name (multi-GPU). The EDID is now always returned in
+a malloc'd buffer.
+---
+ dlls/winex11.drv/xrandr.c | 111 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 103 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/winex11.drv/xrandr.c b/dlls/winex11.drv/xrandr.c
+index b147b95..1a0f46a 100644
+--- a/dlls/winex11.drv/xrandr.c
++++ b/dlls/winex11.drv/xrandr.c
+@@ -27,6 +27,11 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <unistd.h>
+ #include <X11/Xlib.h>
+ #ifdef HAVE_X11_EXTENSIONS_XRANDR_H
+ #include <X11/extensions/Xrandr.h>
+@@ -531,22 +536,113 @@ static void get_screen_size( XRRScreenResources *resources, unsigned int *width,
+     }
+ }
+ 
+-static unsigned int get_edid( RROutput output, unsigned char **prop )
++/* Read a whole sysfs file; returns its size, with the data in a malloc'd buffer. */
++static unsigned int read_sysfs_file( const char *path, unsigned char **data )
++{
++    unsigned char *buf = NULL, *new_buf;
++    size_t size = 0, alloc = 0;
++    ssize_t ret;
++    int fd;
++
++    *data = NULL;
++    if ((fd = open( path, O_RDONLY )) == -1) return 0;
++    for (;;)
++    {
++        if (size == alloc)
++        {
++            if (alloc >= 65536 || !(new_buf = realloc( buf, alloc ? alloc * 2 : 512 ))) break;
++            buf = new_buf;
++            alloc = alloc ? alloc * 2 : 512;
++        }
++        if ((ret = read( fd, buf + size, alloc - size )) <= 0) break;
++        size += ret;
++    }
++    close( fd );
++    if (!size)
++    {
++        free( buf );
++        return 0;
++    }
++    *data = buf;
++    return size;
++}
++
++/* XWayland gives its outputs the compositor's connector names (DP-1, HDMI-A-1...) but no
++ * EDID property; the kernel has the EDID under the same connector name. Only use it when the
++ * name identifies one connected connector, i.e. not when several GPUs have one of that name. */
++static unsigned int get_edid_from_drm( const char *name, unsigned char **edid )
++{
++    unsigned char *data, *found = NULL;
++    unsigned int size, found_size = 0, count = 0;
++    char path[PATH_MAX];
++    struct dirent *de;
++    DIR *dir;
++
++    *edid = NULL;
++    if (!name || !*name || !(dir = opendir( "/sys/class/drm" ))) return 0;
++    while ((de = readdir( dir )))
++    {
++        /* entries are "card<N>-<connector>" */
++        const char *dash = strchr( de->d_name, '-' );
++        if (strncmp( de->d_name, "card", 4 ) || !dash || strcmp( dash + 1, name )) continue;
++        snprintf( path, sizeof(path), "/sys/class/drm/%s/edid", de->d_name );
++        if ((size = read_sysfs_file( path, &data )) < 128)  /* disconnected connectors have none */
++        {
++            free( data );
++            continue;
++        }
++        if (!count++)
++        {
++            found = data;
++            found_size = size;
++        }
++        else free( data );
++    }
++    closedir( dir );
++
++    if (count > 1)
++    {
++        WARN( "%u connected connectors named %s, not using their EDID.\n", count, name );
++        free( found );
++        return 0;
++    }
++    if (found) TRACE( "EDID for output %s from DRM, %u bytes.\n", name, found_size );
++    *edid = found;
++    return found_size;
++}
++
++static BOOL is_xwayland(void)
++{
++    static int xwayland = -1;
++    int major, event, error;
++
++    if (xwayland == -1) xwayland = XQueryExtension( gdi_display, "XWAYLAND", &major, &event, &error );
++    return xwayland;
++}
++
++/* returns the EDID in a malloc'd buffer */
++static unsigned int get_edid( RROutput output, const char *name, unsigned char **edid )
+ {
+     int result, actual_format;
+     unsigned long bytes_after, len;
++    unsigned char *prop;
+     Atom actual_type;
+ 
++    *edid = NULL;
+     result = pXRRGetOutputProperty( gdi_display, output, x11drv_atom(EDID), 0, 128, FALSE, FALSE,
+                                     AnyPropertyType, &actual_type, &actual_format, &len,
+-                                    &bytes_after, prop );
++                                    &bytes_after, &prop );
+ 
+     if (result != Success)
+     {
+         WARN("Could not retrieve EDID property for output %#lx.\n", output);
+-        *prop = NULL;
+         return 0;
+     }
++    if (len && (*edid = malloc( len ))) memcpy( *edid, prop, len );
++    else len = 0;
++    XFree( prop );
++
++    if (!len && is_xwayland()) len = get_edid_from_drm( name, edid );
+     return len;
+ }
+ 
+@@ -1106,7 +1202,7 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+     /* Inactive but attached monitor, no need to check for mirrored/replica monitors */
+     if (!output_info->crtc || !crtc_info->mode)
+     {
+-        monitors[monitor_count].edid_len = get_edid( adapter_id, &monitors[monitor_count].edid );
++        monitors[monitor_count].edid_len = get_edid( adapter_id, output_info->name, &monitors[monitor_count].edid );
+         monitor_count = 1;
+     }
+     /* Active monitors, need to find other monitors with the same coordinates as mirrored */
+@@ -1157,6 +1253,7 @@ static BOOL xrandr14_get_monitors( ULONG_PTR adapter_id, struct gdi_monitor **ne
+                         primary_index = monitor_count;
+ 
+                     monitors[monitor_count].edid_len = get_edid( screen_resources->outputs[i],
++                                                                 enum_output_info->name,
+                                                                  &monitors[monitor_count].edid );
+                     monitor_count++;
+                 }
+@@ -1200,8 +1297,7 @@ done:
+     {
+         for (i = 0; i < monitor_count; i++)
+         {
+-            if (monitors[i].edid)
+-                XFree( monitors[i].edid );
++            free( monitors[i].edid );
+         }
+         free( monitors );
+         ERR("Failed to get monitors\n");
+@@ -1215,8 +1311,7 @@ static void xrandr14_free_monitors( struct gdi_monitor *monitors, int count )
+ 
+     for (i = 0; i < count; i++)
+     {
+-        if (monitors[i].edid)
+-            XFree( monitors[i].edid );
++        free( monitors[i].edid );
+     }
+     free( monitors );
+ }

@@ -1,0 +1,666 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SciFi-Bob <6075084+SciFi-Bob@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:03:55 +0000
+Subject: [PATCH] ntdll, server: Support listing the named pipe directory.
+
+FindFirstFile("\\.\pipe\*") and NtQueryDirectoryFile on \??\pipe\
+failed, as only Unix directories could be listed. Software discovers
+services by listing pipes (e.g. Tobii's stream engine finds its trackers
+this way).
+
+The server keeps, per directory handle, a snapshot of the pipes (taken on
+the first query and on restart, so positions stay valid while pipes come
+and go), the search mask and the position; ntdll serialises the query and
+the position update. Matching Windows (see the tests): EndOfFile and
+AllocationSize hold the current and maximum number of instances, the mask
+of the first query is kept for the handle's lifetime, an empty result is
+STATUS_NO_MORE_FILES even on the first query, and an entry truncated with
+STATUS_BUFFER_OVERFLOW is returned again by the next query.
+
+Changes the server protocol; run tools/make_requests after applying.
+---
+ dlls/ntdll/tests/pipe.c | 220 ++++++++++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/file.c  | 146 ++++++++++++++++++++++++++
+ server/named_pipe.c     | 121 ++++++++++++++++++++++
+ server/object.c         |  13 +++
+ server/object.h         |   3 +
+ server/protocol.def     |  28 +++++
+ 6 files changed, 531 insertions(+)
+
+diff --git a/dlls/ntdll/tests/pipe.c b/dlls/ntdll/tests/pipe.c
+index 8a2c8e5..016b67e 100644
+--- a/dlls/ntdll/tests/pipe.c
++++ b/dlls/ntdll/tests/pipe.c
+@@ -3141,6 +3141,223 @@ static void test_async_cancel_on_handle_close(void)
+     CloseHandle(process_handle);
+ }
+ 
++static HANDLE create_dir_test_pipe( const WCHAR *name, DWORD max_instances )
++{
++    WCHAR path[MAX_PATH];
++    HANDLE pipe;
++
++    swprintf( path, ARRAY_SIZE(path), L"\\\\.\\pipe\\%s", name );
++    pipe = CreateNamedPipeW( path, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, max_instances,
++                             4096, 4096, 0, NULL );
++    ok( pipe != INVALID_HANDLE_VALUE, "CreateNamedPipe %s failed, error %lu\n", debugstr_w(path), GetLastError() );
++    return pipe;
++}
++
++static HANDLE open_pipe_directory(void)
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE dir;
++
++    pRtlInitUnicodeString( &name, L"\\??\\pipe\\" );
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    status = NtOpenFile( &dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                         FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT );
++    ok( !status, "NtOpenFile \\??\\pipe\\ failed, status %#lx\n", status );
++    return status ? NULL : dir;
++}
++
++/* Query one batch with the given mask; returns the status and fills names/entries. */
++static NTSTATUS query_pipe_directory( HANDLE dir, const WCHAR *mask, FILE_INFORMATION_CLASS class, BOOLEAN single,
++                                      BOOLEAN restart, void *buffer, ULONG size, IO_STATUS_BLOCK *io )
++{
++    UNICODE_STRING mask_str;
++
++    if (mask) pRtlInitUnicodeString( &mask_str, mask );
++    memset( io, 0xcc, sizeof(*io) );
++    return NtQueryDirectoryFile( dir, NULL, NULL, NULL, io, buffer, size, class, single,
++                                 mask ? &mask_str : NULL, restart );
++}
++
++static BOOL dir_entry_is( const FILE_DIRECTORY_INFORMATION *info, const WCHAR *name )
++{
++    return info->FileNameLength == wcslen( name ) * sizeof(WCHAR) &&
++           !memcmp( info->FileName, name, info->FileNameLength );
++}
++
++static void test_pipe_directory(void)
++{
++    static const WCHAR first[] = L"wine_test_pipedir_1", second[] = L"wine_test_pipedir_2";
++    static const WCHAR mask_all[] = L"wine_test_pipedir_*", mask_none[] = L"wine_test_pipedir_none*";
++    HANDLE first_pipes[2], second_pipe, dir, find;
++    FILE_DIRECTORY_INFORMATION *info;
++    FILE_NAMES_INFORMATION *names;
++    WIN32_FIND_DATAW find_data;
++    BOOL seen_first, seen_second;
++    char buffer[4096];
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    ULONG offset;
++
++    first_pipes[0] = create_dir_test_pipe( first, 3 );
++    first_pipes[1] = create_dir_test_pipe( first, 3 );
++    second_pipe = create_dir_test_pipe( second, PIPE_UNLIMITED_INSTANCES );
++
++    /* FindFirstFile on \\.\pipe\ */
++    find = FindFirstFileW( L"\\\\.\\pipe\\wine_test_pipedir_*", &find_data );
++    ok( find != INVALID_HANDLE_VALUE, "FindFirstFile failed, error %lu\n", GetLastError() );
++    seen_first = seen_second = FALSE;
++    if (find != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            trace( "found %s attributes %#lx size %lu:%lu\n", debugstr_w(find_data.cFileName),
++                   find_data.dwFileAttributes, find_data.nFileSizeHigh, find_data.nFileSizeLow );
++            ok( find_data.dwFileAttributes == FILE_ATTRIBUTE_NORMAL, "got attributes %#lx\n", find_data.dwFileAttributes );
++            ok( !find_data.nFileSizeHigh, "got size high %lu\n", find_data.nFileSizeHigh );
++            if (!wcscmp( find_data.cFileName, first ))
++            {
++                ok( find_data.nFileSizeLow == 2, "got size %lu\n", find_data.nFileSizeLow );
++                seen_first = TRUE;
++            }
++            else if (!wcscmp( find_data.cFileName, second ))
++            {
++                ok( find_data.nFileSizeLow == 1, "got size %lu\n", find_data.nFileSizeLow );
++                seen_second = TRUE;
++            }
++            else ok( 0, "unexpected name %s\n", debugstr_w(find_data.cFileName) );
++        } while (FindNextFileW( find, &find_data ));
++        ok( GetLastError() == ERROR_NO_MORE_FILES, "got error %lu\n", GetLastError() );
++        FindClose( find );
++    }
++    ok( seen_first && seen_second, "pipes not listed: %d %d\n", seen_first, seen_second );
++
++    SetLastError( 0xdeadbeef );
++    find = FindFirstFileW( L"\\\\.\\pipe\\wine_test_pipedir_none*", &find_data );
++    ok( find == INVALID_HANDLE_VALUE, "FindFirstFile succeeded\n" );
++    ok( GetLastError() == ERROR_NO_MORE_FILES, "got error %lu\n", GetLastError() );
++
++    if (!(dir = open_pipe_directory())) goto done;
++
++    /* an exact name, FileDirectoryInformation */
++    status = query_pipe_directory( dir, first, FileDirectoryInformation, FALSE, TRUE, buffer, sizeof(buffer), &io );
++    ok( !status, "got status %#lx\n", status );
++    ok( io.Status == status, "got io status %#lx\n", io.Status );
++    info = (FILE_DIRECTORY_INFORMATION *)buffer;
++    ok( dir_entry_is( info, first ), "got name %s\n", debugstr_wn(info->FileName, info->FileNameLength / sizeof(WCHAR)) );
++    ok( !info->NextEntryOffset, "got next offset %lu\n", info->NextEntryOffset );
++    ok( io.Information == offsetof(FILE_DIRECTORY_INFORMATION, FileName) + info->FileNameLength,
++        "got information %Iu\n", io.Information );
++    ok( info->FileAttributes == FILE_ATTRIBUTE_NORMAL, "got attributes %#lx\n", info->FileAttributes );
++    /* current and maximum number of instances */
++    ok( info->EndOfFile.QuadPart == 2, "got end of file %I64d\n", info->EndOfFile.QuadPart );
++    ok( info->AllocationSize.QuadPart == 3, "got allocation size %I64d\n", info->AllocationSize.QuadPart );
++    ok( !info->CreationTime.QuadPart && !info->LastAccessTime.QuadPart && !info->LastWriteTime.QuadPart
++        && !info->ChangeTime.QuadPart, "got times %I64x %I64x %I64x %I64x\n", info->CreationTime.QuadPart,
++        info->LastAccessTime.QuadPart, info->LastWriteTime.QuadPart, info->ChangeTime.QuadPart );
++
++    status = query_pipe_directory( dir, first, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( status == STATUS_NO_MORE_FILES, "got status %#lx\n", status );
++
++    /* the mask of the first query is kept for the handle, even on restart */
++    status = query_pipe_directory( dir, second, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( status == STATUS_NO_MORE_FILES, "got status %#lx\n", status );
++    status = query_pipe_directory( dir, second, FileDirectoryInformation, FALSE, TRUE, buffer, sizeof(buffer), &io );
++    ok( !status, "got status %#lx\n", status );
++    info = (FILE_DIRECTORY_INFORMATION *)buffer;
++    ok( dir_entry_is( info, first ), "got name %s\n", debugstr_wn(info->FileName, info->FileNameLength / sizeof(WCHAR)) );
++    CloseHandle( dir );
++
++    if (!(dir = open_pipe_directory())) goto done;
++    status = query_pipe_directory( dir, second, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( !status, "got status %#lx\n", status );
++    info = (FILE_DIRECTORY_INFORMATION *)buffer;
++    ok( dir_entry_is( info, second ), "got name %s\n", debugstr_wn(info->FileName, info->FileNameLength / sizeof(WCHAR)) );
++    ok( info->EndOfFile.QuadPart == 1, "got end of file %I64d\n", info->EndOfFile.QuadPart );
++    ok( info->AllocationSize.QuadPart == 0xffffffff, "got allocation size %I64d\n", info->AllocationSize.QuadPart );
++    CloseHandle( dir );
++
++    /* single entries, then restart */
++    if (!(dir = open_pipe_directory())) goto done;
++    seen_first = seen_second = FALSE;
++    for (;;)
++    {
++        status = query_pipe_directory( dir, mask_all, FileDirectoryInformation, TRUE, FALSE, buffer, sizeof(buffer), &io );
++        if (status) break;
++        info = (FILE_DIRECTORY_INFORMATION *)buffer;
++        ok( !info->NextEntryOffset, "got next offset %lu\n", info->NextEntryOffset );
++        if (dir_entry_is( info, first )) seen_first = TRUE;
++        else if (dir_entry_is( info, second )) seen_second = TRUE;
++    }
++    ok( status == STATUS_NO_MORE_FILES, "got status %#lx\n", status );
++    ok( seen_first && seen_second, "pipes not listed: %d %d\n", seen_first, seen_second );
++    status = query_pipe_directory( dir, mask_all, FileDirectoryInformation, TRUE, TRUE, buffer, sizeof(buffer), &io );
++    ok( !status, "restart: got status %#lx\n", status );
++    CloseHandle( dir );
++
++    /* both entries in one call, FileNamesInformation */
++    if (!(dir = open_pipe_directory())) goto done;
++    status = query_pipe_directory( dir, mask_all, FileNamesInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( !status, "got status %#lx\n", status );
++    seen_first = seen_second = FALSE;
++    for (offset = 0;;)
++    {
++        names = (FILE_NAMES_INFORMATION *)(buffer + offset);
++        if (names->FileNameLength == sizeof(first) - sizeof(WCHAR) && !memcmp( names->FileName, first, names->FileNameLength ))
++            seen_first = TRUE;
++        if (names->FileNameLength == sizeof(second) - sizeof(WCHAR) && !memcmp( names->FileName, second, names->FileNameLength ))
++            seen_second = TRUE;
++        if (!names->NextEntryOffset) break;
++        offset += names->NextEntryOffset;
++    }
++    ok( seen_first && seen_second, "pipes not listed: %d %d\n", seen_first, seen_second );
++    CloseHandle( dir );
++
++    /* a buffer smaller than the structure */
++    if (!(dir = open_pipe_directory())) goto done;
++    status = query_pipe_directory( dir, first, FileDirectoryInformation, FALSE, FALSE, buffer,
++                                   offsetof(FILE_DIRECTORY_INFORMATION, FileName) + 2 * sizeof(WCHAR), &io );
++    ok( status == STATUS_INFO_LENGTH_MISMATCH, "got status %#lx\n", status );
++    CloseHandle( dir );
++
++    /* a buffer too small for the first name */
++    if (!(dir = open_pipe_directory())) goto done;
++    status = query_pipe_directory( dir, first, FileDirectoryInformation, FALSE, FALSE, buffer,
++                                   sizeof(FILE_DIRECTORY_INFORMATION) + 2 * sizeof(WCHAR), &io );
++    info = (FILE_DIRECTORY_INFORMATION *)buffer;
++    ok( status == STATUS_BUFFER_OVERFLOW, "got status %#lx\n", status );
++    ok( io.Information == sizeof(FILE_DIRECTORY_INFORMATION) + 2 * sizeof(WCHAR), "got information %Iu\n", io.Information );
++    ok( info->FileNameLength == sizeof(first) - sizeof(WCHAR), "got name length %lu\n", info->FileNameLength );
++    /* unlike file systems, the truncated entry is returned again */
++    status = query_pipe_directory( dir, first, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( !status, "got status %#lx\n", status );
++    ok( dir_entry_is( info, first ), "got name %s\n", debugstr_wn(info->FileName, info->FileNameLength / sizeof(WCHAR)) );
++    CloseHandle( dir );
++
++    /* no match on a fresh handle, then after a scan */
++    if (!(dir = open_pipe_directory())) goto done;
++    status = query_pipe_directory( dir, mask_none, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( status == STATUS_NO_MORE_FILES, "got status %#lx\n", status );
++    status = query_pipe_directory( dir, mask_none, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( status == STATUS_NO_MORE_FILES, "got status %#lx\n", status );
++    CloseHandle( dir );
++
++    /* a closed pipe is no longer listed */
++    CloseHandle( second_pipe );
++    second_pipe = NULL;
++    if (!(dir = open_pipe_directory())) goto done;
++    status = query_pipe_directory( dir, second, FileDirectoryInformation, FALSE, FALSE, buffer, sizeof(buffer), &io );
++    ok( status == STATUS_NO_MORE_FILES, "got status %#lx\n", status );
++    CloseHandle( dir );
++
++done:
++    CloseHandle( first_pipes[0] );
++    CloseHandle( first_pipes[1] );
++    if (second_pipe) CloseHandle( second_pipe );
++}
++
+ START_TEST(pipe)
+ {
+     char **argv;
+@@ -3181,6 +3398,9 @@ START_TEST(pipe)
+     trace("starting FILE_PIPE_INFORMATION tests\n");
+     test_filepipeinfo();
+ 
++    trace("starting pipe directory tests\n");
++    test_pipe_directory();
++
+     if (!pOpenThread || !pQueueUserAPC)
+         return;
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d99a9a1..45d705d 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2565,6 +2565,143 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
+ }
+ 
+ 
++/***********************************************************************
++ *           get_pipe_dir_entry
++ *
++ * Fill one directory entry for a named pipe; the counterpart of get_dir_data_entry.
++ * As on Windows, EndOfFile is the current and AllocationSize the maximum number of instances.
++ */
++static NTSTATUS get_pipe_dir_entry( const struct named_pipe_dir_entry *entry, void *info_ptr, IO_STATUS_BLOCK *io,
++                                    ULONG max_length, FILE_INFORMATION_CLASS class,
++                                    union file_directory_info **last_info )
++{
++    const WCHAR *name = (const WCHAR *)(entry + 1);
++    ULONG start, dir_size, name_len = entry->name_len;
++    union file_directory_info *info;
++
++    start = dir_info_align( io->Information );
++    dir_size = dir_info_size( class, 0 );
++    if (start + dir_size > max_length) return STATUS_MORE_ENTRIES;
++
++    max_length -= start + dir_size;
++    /* if this is not the first entry, fail; the first entry is always returned (but truncated) */
++    if (*last_info && name_len > max_length) return STATUS_MORE_ENTRIES;
++
++    info = (union file_directory_info *)((char *)info_ptr + start);
++    memset( info, 0, dir_size );
++    if (class != FileNamesInformation)
++    {
++        info->dir.EndOfFile.QuadPart = entry->instances;
++        info->dir.AllocationSize.QuadPart = entry->max_instances;
++        info->dir.FileAttributes = FILE_ATTRIBUTE_NORMAL;
++    }
++
++    switch (class)
++    {
++    case FileDirectoryInformation:           info->dir.FileNameLength = name_len; break;
++    case FileFullDirectoryInformation:       info->full.FileNameLength = name_len; break;
++    case FileIdFullDirectoryInformation:     info->id_full.FileNameLength = name_len; break;
++    case FileBothDirectoryInformation:       info->both.FileNameLength = name_len; break;
++    case FileIdBothDirectoryInformation:     info->id_both.FileNameLength = name_len; break;
++    case FileIdExtdBothDirectoryInformation: info->extd_both.FileNameLength = name_len; break;
++    case FileIdGlobalTxDirectoryInformation: info->id_tx.FileNameLength = name_len; break;
++    case FileNamesInformation:               info->names.FileNameLength = name_len; break;
++    default: assert(0); return 0;
++    }
++
++    memcpy( (char *)info + dir_size, name, min( name_len, max_length ) );
++    io->Information = start + dir_size + min( name_len, max_length );
++    if (*last_info) (*last_info)->next = (char *)info - (char *)*last_info;
++    *last_info = info;
++    return name_len > max_length ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
++ *           list_named_pipe_dir
++ *
++ * NtQueryDirectoryFile on the named pipe root directory (\\.\pipe\), which has no Unix
++ * directory behind it: the server keeps a snapshot of the pipes, the mask and the position
++ * for the handle. Returns STATUS_OBJECT_TYPE_MISMATCH if the handle is something else.
++ */
++static NTSTATUS list_named_pipe_dir( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
++                                     FILE_INFORMATION_CLASS class, BOOLEAN single_entry,
++                                     const UNICODE_STRING *mask, BOOLEAN restart_scan )
++{
++    union file_directory_info *last_info = NULL;
++    char stack_data[1024], *data = stack_data, *new_data;
++    data_size_t size = sizeof(stack_data), total = 0, mask_len = 0, off;
++    unsigned int pos = 0, index, status;
++    UNICODE_STRING kept_mask;
++
++    mutex_lock( &dir_mutex );  /* the query and the position update below go together */
++    for (;;)
++    {
++        SERVER_START_REQ( query_named_pipe_dir )
++        {
++            req->handle  = wine_server_obj_handle( handle );
++            req->restart = restart_scan;
++            if (mask && mask->Length) wine_server_add_data( req, mask->Buffer, mask->Length );
++            wine_server_set_reply( req, data, size );
++            status   = wine_server_call( req );
++            pos      = reply->pos;
++            mask_len = reply->mask_len;
++            total    = reply->total;
++        }
++        SERVER_END_REQ;
++        if (status != STATUS_BUFFER_OVERFLOW || total <= size) break;
++        if (!(new_data = realloc( data == stack_data ? NULL : data, total )))
++        {
++            status = STATUS_NO_MEMORY;
++            break;
++        }
++        data = new_data;
++        size = total;
++        restart_scan = FALSE;  /* the snapshot was already taken */
++    }
++    if (status) goto done;
++
++    kept_mask.Buffer = (WCHAR *)data;
++    kept_mask.Length = kept_mask.MaximumLength = mask_len;
++    io->Information = 0;
++
++    off = (mask_len + 3) & ~3;
++    for (index = pos; off + sizeof(struct named_pipe_dir_entry) <= total; index++)
++    {
++        const struct named_pipe_dir_entry *entry = (const struct named_pipe_dir_entry *)(data + off);
++
++        off += (sizeof(*entry) + entry->name_len + 3) & ~3;
++        if (!mask_len || match_filename( (const WCHAR *)(entry + 1), entry->name_len / sizeof(WCHAR), &kept_mask ))
++        {
++            status = get_pipe_dir_entry( entry, buffer, io, length, class, &last_info );
++            /* unlike file systems, Windows returns a truncated entry again on the next query */
++            if (status == STATUS_MORE_ENTRIES || status == STATUS_BUFFER_OVERFLOW) break;
++        }
++        pos = index + 1;
++        if (single_entry && last_info) break;
++    }
++
++    /* unlike file systems, Windows doesn't return STATUS_NO_SUCH_FILE on the first query */
++    if (!last_info) status = STATUS_NO_MORE_FILES;
++    else if (status == STATUS_MORE_ENTRIES) status = STATUS_SUCCESS;
++
++    SERVER_START_REQ( set_named_pipe_dir_pos )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        req->pos    = pos;
++        wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    io->Status = status;
++
++done:
++    mutex_unlock( &dir_mutex );
++    if (data != stack_data) free( data );
++    TRACE( "named pipe directory => %x (%ld)\n", status, io->Information );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQueryDirectoryFile   (NTDLL.@)
+  */
+@@ -2615,7 +2752,16 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+     if (!buffer) return STATUS_ACCESS_VIOLATION;
+ 
+     if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, NULL )))
++    {
++        if (status == STATUS_BAD_DEVICE_TYPE)
++        {
++            /* no Unix fd: the named pipe root directory is listed by the server */
++            unsigned int pipe_status = list_named_pipe_dir( handle, io, buffer, length, info_class,
++                                                            single_entry, mask, restart_scan );
++            if (pipe_status != STATUS_OBJECT_TYPE_MISMATCH) return pipe_status;
++        }
+         return status;
++    }
+ 
+     if (type != FD_TYPE_DIR)
+     {
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index 8096d1a..343d3c4 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -100,6 +100,13 @@ struct named_pipe_device_file
+     struct object             obj;         /* object header */
+     struct fd                *fd;          /* pseudo-fd for ioctls */
+     struct named_pipe_device *device;      /* named pipe device */
++    /* directory listing state, for the root directory only */
++    WCHAR                    *scan_mask;   /* search mask, kept from the first query */
++    data_size_t               scan_mask_len;
++    char                     *scan_data;   /* snapshot of the pipes: struct named_pipe_dir_entry + name */
++    data_size_t               scan_size;   /* size of the snapshot */
++    unsigned int              scan_pos;    /* index of the next entry to return */
++    int                       scanned;     /* the snapshot has been taken */
+ };
+ 
+ struct named_pipe_init_data
+@@ -521,6 +528,12 @@ static struct object *named_pipe_device_lookup_name( struct object *obj, struct
+ 
+         dir->fd = NULL;  /* defer alloc_pseudo_fd() until after we have options */
+         dir->device = (struct named_pipe_device *)grab_object( obj );
++        dir->scan_mask = NULL;
++        dir->scan_mask_len = 0;
++        dir->scan_data = NULL;
++        dir->scan_size = 0;
++        dir->scan_pos = 0;
++        dir->scanned = 0;
+ 
+         return &dir->obj;
+     }
+@@ -538,6 +551,12 @@ static struct object *named_pipe_device_open_file( struct object *obj, unsigned
+ 
+     if (!(file = alloc_object( &named_pipe_device_file_ops ))) return NULL;
+     file->device = (struct named_pipe_device *)grab_object( obj );
++    file->scan_mask = NULL;
++    file->scan_mask_len = 0;
++    file->scan_data = NULL;
++    file->scan_size = 0;
++    file->scan_pos = 0;
++    file->scanned = 0;
+     if (!(file->fd = alloc_pseudo_fd( &named_pipe_device_fd_ops, obj, options )))
+     {
+         release_object( file );
+@@ -665,6 +684,8 @@ static void named_pipe_dir_destroy( struct object *obj )
+     struct named_pipe_device_file *file = (struct named_pipe_device_file *)obj;
+     assert( obj->ops == &named_pipe_dir_ops );
+     if (file->fd) release_object( file->fd );
++    free( file->scan_mask );
++    free( file->scan_data );
+     release_object( file->device );
+ }
+ 
+@@ -1646,3 +1667,103 @@ DECL_HANDLER(create_named_pipe)
+ 
+     release_object( pipe );
+ }
++
++struct pipe_dir_snapshot
++{
++    char        *data;    /* output buffer, or NULL to only compute the size */
++    data_size_t  size;
++};
++
++static void add_pipe_dir_entry( const struct object_name *name, void *context )
++{
++    struct pipe_dir_snapshot *snapshot = context;
++    data_size_t size = (sizeof(struct named_pipe_dir_entry) + name->len + 3) & ~3;
++    const struct named_pipe *pipe = (const struct named_pipe *)name->obj;
++    struct named_pipe_dir_entry *entry;
++
++    if (pipe->obj.ops != &named_pipe_ops) return;
++    if (snapshot->data)
++    {
++        entry = (struct named_pipe_dir_entry *)(snapshot->data + snapshot->size);
++        memset( entry, 0, size );
++        entry->instances     = pipe->instances;
++        entry->max_instances = pipe->maxinstances;
++        entry->name_len      = name->len;
++        memcpy( entry + 1, name->name, name->len );
++    }
++    snapshot->size += size;
++}
++
++/* take a snapshot of the pipes, so that positions stay valid while pipes come and go */
++static int take_pipe_dir_snapshot( struct named_pipe_device_file *dir )
++{
++    struct pipe_dir_snapshot snapshot = { NULL, 0 };
++
++    enum_namespace_names( dir->device->pipes, add_pipe_dir_entry, &snapshot );
++    if (snapshot.size && !(snapshot.data = mem_alloc( snapshot.size ))) return 0;
++    snapshot.size = 0;
++    if (snapshot.data) enum_namespace_names( dir->device->pipes, add_pipe_dir_entry, &snapshot );
++
++    free( dir->scan_data );
++    dir->scan_data = snapshot.data;
++    dir->scan_size = snapshot.size;
++    dir->scan_pos  = 0;
++    dir->scanned   = 1;
++    return 1;
++}
++
++/* list the named pipe root directory */
++DECL_HANDLER(query_named_pipe_dir)
++{
++    struct named_pipe_device_file *dir;
++    data_size_t mask_size, start = 0, entry_size;
++    const struct named_pipe_dir_entry *entry;
++    unsigned int i;
++    char *data;
++
++    if (!(dir = (struct named_pipe_device_file *)get_handle_obj( current->process, req->handle,
++                                                                  FILE_LIST_DIRECTORY, &named_pipe_dir_ops )))
++        return;
++
++    /* as on Windows, the mask of the first query is used for the lifetime of the handle */
++    if (!dir->scan_mask && get_req_data_size())
++    {
++        if (!(dir->scan_mask = memdup( get_req_data(), get_req_data_size() ))) goto done;
++        dir->scan_mask_len = get_req_data_size();
++    }
++    if ((req->restart || !dir->scanned) && !take_pipe_dir_snapshot( dir )) goto done;
++
++    for (i = 0; i < dir->scan_pos && start < dir->scan_size; i++)
++    {
++        entry = (const struct named_pipe_dir_entry *)(dir->scan_data + start);
++        entry_size = (sizeof(*entry) + entry->name_len + 3) & ~3;
++        start += entry_size;
++    }
++
++    mask_size = (dir->scan_mask_len + 3) & ~3;
++    reply->pos      = dir->scan_pos;
++    reply->mask_len = dir->scan_mask_len;
++    reply->total    = mask_size + dir->scan_size - start;
++
++    if (reply->total > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );
++    else if ((data = set_reply_data_size( reply->total )))
++    {
++        memset( data, 0, mask_size );
++        if (dir->scan_mask_len) memcpy( data, dir->scan_mask, dir->scan_mask_len );
++        memcpy( data + mask_size, dir->scan_data + start, dir->scan_size - start );
++    }
++done:
++    release_object( dir );
++}
++
++/* set the scan position on the named pipe root directory */
++DECL_HANDLER(set_named_pipe_dir_pos)
++{
++    struct named_pipe_device_file *dir;
++
++    if (!(dir = (struct named_pipe_device_file *)get_handle_obj( current->process, req->handle,
++                                                                  FILE_LIST_DIRECTORY, &named_pipe_dir_ops )))
++        return;
++    dir->scan_pos = req->pos;
++    release_object( dir );
++}
+diff --git a/server/object.c b/server/object.c
+index e977b89..a176bbd 100644
+--- a/server/object.c
++++ b/server/object.c
+@@ -620,6 +620,19 @@ struct object *find_object_index( const struct namespace *namespace, unsigned in
+     return NULL;
+ }
+ 
++/* call a function for each name in a namespace */
++void enum_namespace_names( const struct namespace *namespace,
++                           void (*callback)( const struct object_name *name, void *context ),
++                           void *context )
++{
++    const struct object_name *ptr;
++    unsigned int i;
++
++    for (i = 0; i < namespace->hash_size; i++)
++        LIST_FOR_EACH_ENTRY( ptr, &namespace->names[i], const struct object_name, entry )
++            callback( ptr, context );
++}
++
+ /* allocate a namespace */
+ struct namespace *create_namespace( unsigned int hash_size )
+ {
+diff --git a/server/object.h b/server/object.h
+index 3c19d15..47099eb 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -176,6 +176,9 @@ obj_handle_t create_named_obj_handle( struct process *process, const struct obje
+ extern void *open_named_object( const struct object_params *params );
+ extern void unlink_named_object( struct object *obj );
+ extern struct namespace *create_namespace( unsigned int hash_size );
++extern void enum_namespace_names( const struct namespace *namespace,
++                                 void (*callback)( const struct object_name *name, void *context ),
++                                 void *context );
+ extern void free_kernel_objects( struct object *obj );
+ /* grab/release_object can take any pointer, but you better make sure */
+ /* that the thing pointed to starts with a struct object... */
+diff --git a/server/protocol.def b/server/protocol.def
+index 21727a9..28a9136 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -2675,6 +2675,34 @@ enum message_type
+     int            created;
+ @END
+ 
++
++/* An entry of a named pipe directory listing, followed by the name padded to 4 bytes */
++struct named_pipe_dir_entry
++{
++    unsigned int instances;      /* current number of instances */
++    unsigned int max_instances;  /* maximum number of instances */
++    data_size_t  name_len;       /* length of the name in bytes */
++};
++
++/* List the named pipe root directory, for NtQueryDirectoryFile */
++@REQ(query_named_pipe_dir)
++    obj_handle_t handle;        /* handle to the named pipe root directory */
++    int          restart;       /* restart the scan from the first name, with a new snapshot */
++    VARARG(mask,unicode_str);   /* search mask, kept if the handle has none yet */
++@REPLY
++    unsigned int pos;           /* index of the first returned entry */
++    data_size_t  mask_len;      /* length of the kept mask at the start of the data */
++    data_size_t  total;         /* size of the data needed */
++    VARARG(data,bytes);         /* kept mask padded to 4, then the remaining struct named_pipe_dir_entry */
++@END
++
++
++/* Set the scan position on the named pipe root directory */
++@REQ(set_named_pipe_dir_pos)
++    obj_handle_t handle;        /* handle to the named pipe root directory */
++    unsigned int pos;           /* index of the next entry to return */
++@END
++
+ /* flags in create_named_pipe and get_named_pipe_info */
+ #define NAMED_PIPE_MESSAGE_STREAM_WRITE 0x0001
+ #define NAMED_PIPE_MESSAGE_STREAM_READ  0x0002
